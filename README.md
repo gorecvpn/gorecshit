@@ -2,7 +2,7 @@
 
 Однокомандное hardening-окружение для **нод Remnawave** (Debian 11+ / Ubuntu 20.04+).
 
-**Версия: 2.10.1**
+**Версия: 2.10.2**
 
 📍 **[Карта: как вычисляют VPN-ноду и что закрывает gorecshit](docs/detection-vectors.md)** — активное зондирование, DPI, Shodan/Censys, порты, IPv6, PTR, abuse и т.д.
 
@@ -97,7 +97,7 @@ sudo gorecshit --speedtest full     # полный
 
 Что делает скрипт:
 1. Спрашивает домен (IP не принимает) и проверяет, что A-запись указывает на IP этого сервера. Затем спрашивает path (`/xh`) и локальный порт Xray (`10000`). Текущий `NODE_PORT` только показывает и не меняет.
-2. Если nginx нет, ставит его из официального репозитория nginx.org (stable, проверяет отпечаток ключа `573BFD6B…7BD9BF62`; если репозиторий недоступен, берёт пакет дистрибутива). Ставит certbot. Уже стоящий nginx не заменяет.
+2. Если nginx нет, ставит его из официального репозитория nginx.org (stable, проверяет официальные отпечатки ключей `573BFD6B…`, `8540A6F1…`, `9E9BE90E…`; если ключ или репозиторий недоступны, берёт пакет дистрибутива). Ставит certbot. Уже стоящий nginx не заменяет.
 3. Получает сертификат Let's Encrypt (HTTP-01, webroot `/var/www/certbot`) с deploy-hook `systemctl reload nginx` (дополнительно `/etc/letsencrypt/renewal-hooks/deploy/50-gorecshit-xhttp.sh` с проверкой `nginx -t`).
 4. Пишет `/etc/nginx/conf.d/ДОМЕН.conf` как у «Turkey»: на :80 ACME и 301; на :443 `ssl` + `http2 on` (для nginx < 1.25.1 `listen 443 ssl http2`), буферы заголовков 64k, `location /xh` → `proxy_pass http://127.0.0.1:10000` без буферизации, на `/` по умолчанию `return 404`.
 5. Перед каждым reload делает бэкап конфига (`/var/lib/gorecshit/xhttp-backups/`) и запускает `nginx -t`; если проверка не прошла, возвращает прежний конфиг.
@@ -246,6 +246,15 @@ sudo gorecshit --stealth
 ```
 
 ## Changelog
+
+### v2.10.2 — проверка ключа nginx.org принимала не весь nginx_signing.key
+
+Файл https://nginx.org/keys/nginx_signing.key сейчас содержит **три** официальных ключа (документация: [docs.nginx.com](https://docs.nginx.com/nginx/admin-guide/installing-nginx/installing-nginx-open-source/), [linux_packages.html](https://nginx.org/en/linux_packages.html)):
+- `8540A6F18833A80E9C1653A42FD21310B49F6B46` (signing-key-2, 2024, сейчас подписывает репозиторий) — **первый в файле**;
+- `573BFD6B3D8FBC641079A6ABABF5BD827BD9BF62` (signing-key, 2011, до 2027-05-24);
+- `9E9BE90EACBCDE69FE9B204CBCDCD8A38D88A2B3` (signing-key-3, 2024).
+
+Проверка смотрела только на старый отпечаток `573BFD6B…`. На части систем в разборе оказывался первый ключ 2024 года, проверка не проходила, скрипт писал `[ERR]` и ставил nginx из дистрибутива. Теперь достаточно любого официального отпечатка; посторонний ключ в файле по-прежнему отвергается. Отказ — `[WARN]` со списком найденных отпечатков, затем пакет дистрибутива.
 
 ### v2.10.1 — ложное «запрещённое слово» у сайта XHTTP
 

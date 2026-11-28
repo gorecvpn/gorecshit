@@ -8,7 +8,7 @@
 # Does NOT restart Docker while remnanode/xray is live. Does NOT deploy itself.
 set -Eeuo pipefail
 
-VERSION="2.10.1"
+VERSION="2.10.2"
 SCRIPT_NAME="gorecshit"
 BACKUP_ROOT="/root/hardening-backups"
 # scanner-block ipset: one definition for the refresh script, ufw drop-in and repair (v2.8.1)
@@ -3755,7 +3755,13 @@ XH_STATE_DIR="/var/lib/gorecshit"
 XH_ACME_ROOT="/var/www/certbot"
 XH_BACKUP_DIR="/var/lib/gorecshit/xhttp-backups"
 XH_HOOK="/etc/letsencrypt/renewal-hooks/deploy/50-gorecshit-xhttp.sh"
-XH_NGINX_KEY_FPR="573BFD6B3D8FBC641079A6ABABF5BD827BD9BF62"
+# Официальные отпечатки ключей подписи пакетов nginx.org (все три живут в nginx_signing.key):
+# https://docs.nginx.com/nginx/admin-guide/installing-nginx/installing-nginx-open-source/
+# https://nginx.org/en/linux_packages.html («the output can contain other keys used to sign the packages»)
+# 573B… 2011-08-19, signing-key@nginx.com, до 2027-05-24
+# 8540… 2024-05-29, signing-key-2@nginx.com (сейчас подписывает репозиторий)
+# 9E9B… 2024-05-29, signing-key-3@nginx.com
+XH_NGINX_KEY_FPRS="573BFD6B3D8FBC641079A6ABABF5BD827BD9BF62 8540A6F18833A80E9C1653A42FD21310B49F6B46 9E9BE90EACBCDE69FE9B204CBCDCD8A38D88A2B3"
 XH_EXTRA='{"xmux":{"cMaxReuseTimes":0,"maxConnections":4,"hKeepAlivePeriod":30,"hMaxRequestTimes":"2000-3000","hMaxReusableSecs":"1800-2400"},"noSSEHeader":true,"noGRPCHeader":true,"uplinkDataKey":"X-Data","uplinkChunkSize":"8000-8000","uplinkHTTPMethod":"GET","scMaxBufferedPosts":256,"scMaxEachPostBytes":"12000-12000","uplinkDataPlacement":"header","scMinPostsIntervalMs":16,"serverMaxHeaderBytes":65536}'
 
 _xh_state_file() { printf '%s/xhttp-%s.env' "$XH_STATE_DIR" "$1"; }
@@ -3930,6 +3936,48 @@ _xh_codename() {
   printf '%s' "$c"
 }
 
+_xh_gpg_primary_fps() {
+  # отпечатки первичных ключей в файле (ASCII или keyring), по одному в строке, верхний регистр
+  gpg --batch --no-tty --show-keys --with-colons "$1" 2>/dev/null \
+    | awk -F: '$1=="pub"{w=1; next} $1=="fpr" && w && length($10)==40 { print toupper($10); w=0 }'
+}
+
+_xh_nginx_fpr_trusted() {
+  local f p
+  f="$(printf '%s' "$1" | tr -d ' \t' | tr '[:lower:]' '[:upper:]')"
+  for p in $XH_NGINX_KEY_FPRS; do
+    [[ "$f" == "$p" ]] && return 0
+  done
+  return 1
+}
+
+_xh_nginx_key_verify() {
+  # _xh_nginx_key_verify FILE — rc 0, если есть ≥1 официальный отпечаток и нет посторонних.
+  # При успехе печатает отпечатки в stdout через пробел; отказ — warn (на stderr, чтобы $(…) его не перехватил).
+  local fps xh_fps=() good=0 bad=0 f out=""
+  fps="$(_xh_gpg_primary_fps "$1")"
+  if [[ -z "$fps" ]]; then
+    warn "nginx.org: не удалось прочитать отпечатки ключа (gpg --show-keys)" >&2
+    return 1
+  fi
+  while IFS= read -r f; do
+    [[ -n "$f" ]] || continue
+    xh_fps+=("$f")
+    if _xh_nginx_fpr_trusted "$f"; then good=$((good + 1)); else bad=$((bad + 1)); fi
+  done <<<"$fps"
+  out="${xh_fps[*]}"
+  if [[ "$good" -lt 1 ]]; then
+    warn "nginx.org: ни один отпечаток не совпал с официальными (${XH_NGINX_KEY_FPRS}). В файле: ${out} — репозиторий не подключаю, ставлю nginx из дистрибутива" >&2
+    return 1
+  fi
+  if [[ "$bad" -gt 0 ]]; then
+    warn "nginx.org: в ключе есть посторонний отпечаток (официальные: ${XH_NGINX_KEY_FPRS}; в файле: ${out}) — репозиторий не подключаю, ставлю nginx из дистрибутива" >&2
+    return 1
+  fi
+  printf '%s' "$out"
+  return 0
+}
+
 _xh_setup_nginx_org_repo() {
   # официальный репозиторий nginx.org (stable); rc 1 — не получилось (используем пакет дистрибутива)
   local id="" code key=/usr/share/keyrings/nginx-archive-keyring.gpg list=/etc/apt/sources.list.d/nginx.list
@@ -3945,18 +3993,27 @@ _xh_setup_nginx_org_repo() {
   fi
   local kr="debian-archive-keyring"; [[ "$id" == ubuntu ]] && kr="ubuntu-keyring"
   apt_get_retry install -y -qq curl gnupg2 ca-certificates lsb-release "$kr" >/dev/null 2>&1 || true
-  tmpk="$(mktemp)"
-  if ! curl -fsS --connect-timeout 8 --max-time 30 https://nginx.org/keys/nginx_signing.key | gpg --dearmor >"$tmpk" 2>/dev/null; then
-    rm -f "$tmpk"; warn "nginx.org: не удалось скачать ключ"; return 1
+  tmpk="$(mktemp)"; tmpa="$(mktemp)"
+  if ! curl -fsS --connect-timeout 8 --max-time 30 -o "$tmpa" https://nginx.org/keys/nginx_signing.key; then
+    rm -f "$tmpk" "$tmpa"; warn "nginx.org: не удалось скачать ключ"; return 1
   fi
-  if ! gpg --dry-run --quiet --no-keyring --import --import-options import-show "$tmpk" 2>/dev/null | tr -d ' ' | grep -q "$XH_NGINX_KEY_FPR"; then
-    rm -f "$tmpk"; err "nginx.org: отпечаток ключа не совпал с ${XH_NGINX_KEY_FPR} — репозиторий не подключаю"; return 1
+  local key_fps=""
+  if ! key_fps="$(_xh_nginx_key_verify "$tmpa")"; then
+    rm -f "$tmpk" "$tmpa"; return 1
+  fi
+  if ! gpg --batch --no-tty --dearmor <"$tmpa" >"$tmpk" 2>/dev/null; then
+    rm -f "$tmpk" "$tmpa"; warn "nginx.org: не удалось преобразовать ключ (gpg --dearmor)"; return 1
+  fi
+  # на старом gpg --dearmor может оставить только первый ключ — проверяем keyring ещё раз
+  if ! _xh_nginx_key_verify "$tmpk" >/dev/null; then
+    rm -f "$tmpk" "$tmpa"; return 1
   fi
   backup_file "$key"; backup_file "$list"; backup_file "$pin"
-  install -m 0644 "$tmpk" "$key"; rm -f "$tmpk"
+  install -m 0644 "$tmpk" "$key"
+  rm -f "$tmpk" "$tmpa"
   printf 'deb [signed-by=%s] https://nginx.org/packages/%s %s nginx\n' "$key" "$id" "$code" >"$list"
   printf 'Package: *\nPin: origin nginx.org\nPin: release o=nginx\nPin-Priority: 900\n' >"$pin"
-  ok "Подключён репозиторий nginx.org (stable) для ${id} ${code}, ключ ${XH_NGINX_KEY_FPR}"
+  ok "Подключён репозиторий nginx.org (stable) для ${id} ${code}, ключи ${key_fps}"
 }
 
 _xh_install_packages() {
