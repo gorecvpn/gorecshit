@@ -8,7 +8,7 @@
 # Does NOT restart Docker while remnanode/xray is live. Does NOT deploy itself.
 set -Eeuo pipefail
 
-VERSION="2.9.1"
+VERSION="2.10.0"
 SCRIPT_NAME="gorecshit"
 BACKUP_ROOT="/root/hardening-backups"
 # scanner-block ipset: one definition for the refresh script, ufw drop-in and repair (v2.8.1)
@@ -126,6 +126,21 @@ DO_SPEEDTEST=0            # --speedtest [quick|full]: замер скорост�
 SPEEDTEST_MODE="quick"    # quick | full
 SPEEDTEST_SERVER=""       # --speedtest-server ID (Ookla)
 SPEEDTEST_TMP=""          # temp dir for the current speedtest run
+# v2.10.0 VLESS XHTTP через nginx + TLS (без CDN)
+DO_XHTTP_NGINX=0          # --xhttp-nginx: установить режим (меню 13)
+DO_XHTTP_SITE=0           # --xhttp-site [T]: сменить только сайт на /
+DO_XHTTP_JSON=0           # --xhttp-json: показать JSON для панели
+XH_DOMAIN=""              # --xhttp-domain D
+XH_PATH="/xh"             # --xhttp-path P
+XH_PATH_SET=""
+XH_PORT=10000             # --xhttp-port N (Xray на 127.0.0.1)
+XH_PORT_SET=""
+XH_EMAIL=""               # --xhttp-email E
+XH_THEME=""               # --xhttp-theme none|random|<шаблон>
+XH_SITE_SWITCH=""         # значение --xhttp-site
+XH_SEED=""
+XH_SKIP_DNS=0             # --xhttp-skip-dns-check
+XH_THEME_DONE="none"
 # v2.9.0 защита от обнаружения (всё opt-in, кроме аудита)
 DO_FIND_SNI=0             # --find-sni [IP]: соседи по /24 с TLS1.3+h2 (только чтение)
 FIND_SNI_IP=""
@@ -293,6 +308,7 @@ Usage:
   install.sh --dpi-check             # node egress DNS/TLS checks + RU reachability/16 KB freeze test
   install.sh --audit                 # RU reachability + detectability self-audit (read-only)
   install.sh --speedtest [quick|full]  # server internet speed (download/upload/ping)
+  install.sh --xhttp-nginx [--xhttp-domain D]  # VLESS XHTTP via nginx+TLS (no CDN) + panel JSON
   install.sh --stealth               # hide server fingerprints (banners/MOTD/ICMP FP/…)
   install.sh --site-domain D [--site-email E]   # node subdomain + Let's Encrypt + decoy website
 
@@ -402,6 +418,19 @@ Anti-detection (v2.9.0; all opt-in, audit is read-only):
                              confirm or pass --yes; else curl to Cloudflare, Hetzner, OVH
                              and Selectel (RU). Does not change the system or touch Xray.
   --speedtest-server ID      Optional Ookla server id (together with --speedtest)
+
+VLESS XHTTP via nginx + TLS (v2.10.0, direct, no CDN; menu 13):
+  --xhttp-nginx              Install: domain → A-record check → nginx (nginx.org stable) + certbot
+                             → Let's Encrypt (webroot /var/www/certbot) → /etc/nginx/conf.d/DOMAIN.conf
+                             (location PATH → 127.0.0.1:PORT) → JSON for the Remnawave profile + host
+  --xhttp-domain D           Domain (A record → this server, Cloudflare grey cloud only)
+  --xhttp-path P             XHTTP path (default /xh; must match profile and host)
+  --xhttp-port N             Local Xray port on 127.0.0.1 (default 10000); NODE_PORT is not changed
+  --xhttp-email E            Let's Encrypt e-mail (optional)
+  --xhttp-theme T            Site on /: none (404, default with --yes), random or a template name
+  --xhttp-site [T]           Later: switch only the site on / (none|random|template); asks if omitted
+  --xhttp-json               Print the panel JSON again (saved in /var/lib/gorecshit/xhttp-D-*.json)
+  --xhttp-skip-dns-check     Skip the A-record check
   --stealth                  Hide server fingerprints (SSH banner/MOTD/TTL/ICMP FP; ask before risky)
   --rollback / --uninstall   Restore latest backup under /root/hardening-backups/
   -h, --help                 Show this help
@@ -842,6 +871,33 @@ parse_args() {
         SPEEDTEST_SERVER="${2:-}"
         [[ "$SPEEDTEST_SERVER" =~ ^[0-9]+$ ]] || { err "--speedtest-server принимает числовой ID сервера Ookla"; exit 2; }
         shift 2 ;;
+      --xhttp-nginx) DO_XHTTP_NGINX=1; shift ;;
+      --xhttp-domain) XH_DOMAIN="${2:-}"; shift 2 ;;
+      --xhttp-path)
+        XH_PATH="${2:-}"; XH_PATH_SET=1
+        [[ "$XH_PATH" == /* ]] || XH_PATH="/${XH_PATH}"
+        _xh_valid_path "$XH_PATH" || { err "--xhttp-path: путь вида /xh (латиница, цифры, . _ ~ -)"; exit 2; }
+        shift 2 ;;
+      --xhttp-port)
+        XH_PORT="${2:-}"; XH_PORT_SET=1
+        { is_port "$XH_PORT" && [[ "$XH_PORT" != 80 && "$XH_PORT" != 443 ]]; } || { err "--xhttp-port: 1–65535, не 80/443"; exit 2; }
+        shift 2 ;;
+      --xhttp-email) XH_EMAIL="${2:-}"; shift 2 ;;
+      --xhttp-theme)
+        XH_THEME="${2:-}"
+        _xh_valid_theme "$XH_THEME" || { err "--xhttp-theme: none|random|${SITE_THEMES// /|}"; exit 2; }
+        shift 2 ;;
+      --xhttp-site)
+        DO_XHTTP_SITE=1
+        if [[ -n "${2:-}" && "${2:-}" != --* ]]; then
+          XH_SITE_SWITCH="$2"
+          _xh_valid_theme "$XH_SITE_SWITCH" || { err "--xhttp-site: none|random|${SITE_THEMES// /|}"; exit 2; }
+          shift 2
+        else
+          shift
+        fi ;;
+      --xhttp-json) DO_XHTTP_JSON=1; shift ;;
+      --xhttp-skip-dns-check) XH_SKIP_DNS=1; shift ;;
       --dpi-check) DO_DPI_CHECK=1; shift ;;
       --audit) DO_AUDIT=1; shift ;;
       --stealth) DO_FINGERPRINT_ONLY=1; shift ;;
@@ -889,6 +945,22 @@ parse_args() {
       exit 2
     fi
     if [[ -n "$PANEL_IP" ]]; then DO_SITE=1; else DO_SITE_ONLY=1; fi
+  fi
+  # --xhttp-domain: тот же отказ для IP, что и у --site-domain
+  if [[ -n "$XH_DOMAIN" ]]; then
+    XH_DOMAIN="$(_site_normalize_domain_input "$XH_DOMAIN")"
+    if _site_input_is_ip "$XH_DOMAIN"; then
+      _site_ip_hint
+      err "Флаг --xhttp-domain принимает имя поддомена, не IP."
+      exit 2
+    fi
+    if ! _site_valid_domain "$XH_DOMAIN"; then
+      err "Некорректный --xhttp-domain: ${XH_DOMAIN} (нужно вида xh.example.com)"
+      exit 2
+    fi
+  fi
+  if [[ -n "$XH_EMAIL" && ! "$XH_EMAIL" =~ ^[^@[:space:]]+@[^@[:space:]]+\.[^@[:space:]]+$ ]]; then
+    err "Некорректный --xhttp-email: ${XH_EMAIL}"; exit 2
   fi
 }
 
@@ -3674,6 +3746,758 @@ run_speedtest() {
   return "$ec"
 }
 
+# ---------------------------------------------------------------------------
+# v2.10.0: VLESS XHTTP через nginx + TLS (прямое подключение, без CDN) —
+# копия рабочей ноды «🇹🇷 Turkey»: nginx на 443 с Let's Encrypt проксирует PATH
+# на Xray 127.0.0.1:PORT (security none, xhttp packet-up). На / — 404 или сайт.
+# ---------------------------------------------------------------------------
+XH_STATE_DIR="/var/lib/gorecshit"
+XH_ACME_ROOT="/var/www/certbot"
+XH_BACKUP_DIR="/var/lib/gorecshit/xhttp-backups"
+XH_HOOK="/etc/letsencrypt/renewal-hooks/deploy/50-gorecshit-xhttp.sh"
+XH_NGINX_KEY_FPR="573BFD6B3D8FBC641079A6ABABF5BD827BD9BF62"
+XH_EXTRA='{"xmux":{"cMaxReuseTimes":0,"maxConnections":4,"hKeepAlivePeriod":30,"hMaxRequestTimes":"2000-3000","hMaxReusableSecs":"1800-2400"},"noSSEHeader":true,"noGRPCHeader":true,"uplinkDataKey":"X-Data","uplinkChunkSize":"8000-8000","uplinkHTTPMethod":"GET","scMaxBufferedPosts":256,"scMaxEachPostBytes":"12000-12000","uplinkDataPlacement":"header","scMinPostsIntervalMs":16,"serverMaxHeaderBytes":65536}'
+
+_xh_state_file() { printf '%s/xhttp-%s.env' "$XH_STATE_DIR" "$1"; }
+_xh_conf_file() { printf '/etc/nginx/conf.d/%s.conf' "$1"; }
+_xh_profile_file() { printf '%s/xhttp-%s-profile.json' "$XH_STATE_DIR" "$1"; }
+_xh_host_file() { printf '%s/xhttp-%s-host.json' "$XH_STATE_DIR" "$1"; }
+
+_xh_valid_path() {
+  # /xh, /a/b-c_1.2~ ; не «/» и не /.well-known
+  local p="${1-}"
+  [[ ${#p} -ge 2 && ${#p} -le 128 ]] || return 1
+  [[ "$p" =~ ^/[A-Za-z0-9._~-]+(/[A-Za-z0-9._~-]+)*$ ]] || return 1
+  [[ "$p" != /.well-known* ]]
+}
+
+_xh_valid_theme() {
+  local t="${1-}" x
+  [[ "$t" == "none" || "$t" == "random" ]] && return 0
+  for x in $SITE_THEMES; do [[ "$x" == "$t" ]] && return 0; done
+  return 1
+}
+
+_xh_node_port() {
+  # NODE_PORT remnanode (только чтение, не меняем)
+  local np=""
+  if [[ -f /opt/remnanode/.env ]]; then
+    np="$(grep -E '^(NODE_PORT|APP_PORT)=' /opt/remnanode/.env 2>/dev/null | head -1 | cut -d= -f2- | tr -d '"\r' || true)"
+  fi
+  [[ "$np" =~ ^[0-9]+$ ]] || np=""
+  printf '%s' "$np"
+}
+
+_xh_state_get() {
+  # _xh_state_get FILE KEY
+  sed -n "s/^${2}=//p" "$1" 2>/dev/null | head -1
+}
+
+_xh_state_domains() {
+  local f d
+  for f in "$XH_STATE_DIR"/xhttp-*.env; do
+    [[ -f "$f" ]] || continue
+    d="$(_xh_state_get "$f" XH_DOMAIN)"
+    [[ -n "$d" ]] && printf '%s\n' "$d"
+  done
+}
+
+_xh_any_installed() {
+  [[ -n "$(_xh_state_domains)" ]]
+}
+
+_xh_conf_is_ours_443() {
+  # rc 0 — какой-то наш xhttp-конфиг слушает 443 (для аудита)
+  local d
+  while IFS= read -r d; do
+    [[ -n "$d" ]] || continue
+    grep -qE '^[[:space:]]*listen[[:space:]]+443[[:space:]]' "$(_xh_conf_file "$d")" 2>/dev/null && return 0
+  done < <(_xh_state_domains)
+  return 1
+}
+
+_xh_render_conf() {
+  # _xh_render_conf DOMAIN PATH PORT PHASE(acme|full) THEME(none|<тема>)
+  local d="$1" p="$2" port="$3" phase="$4" theme="${5:-none}" h2listen="" h2on=1
+  if ! _site_nginx_ge_1251; then h2listen=" http2"; h2on=0; fi
+  printf '# Managed by %s %s — VLESS XHTTP через nginx+TLS (%s, path %s → 127.0.0.1:%s, сайт: %s)\n' \
+    "$SCRIPT_NAME" "$VERSION" "$d" "$p" "$port" "$theme"
+  cat <<EOF
+server {
+    listen 80;
+    server_name ${d};
+    location /.well-known/acme-challenge/ { root ${XH_ACME_ROOT}; }
+    location / { return 301 https://\$host\$request_uri; }
+}
+EOF
+  [[ "$phase" == "full" ]] || return 0
+  cat <<EOF
+server {
+    listen 443 ssl${h2listen};
+EOF
+  [[ "$h2on" -eq 1 ]] && echo "    http2 on;"
+  cat <<EOF
+    server_name ${d};
+    ssl_certificate     /etc/letsencrypt/live/${d}/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/${d}/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    large_client_header_buffers 8 64k;
+    client_header_buffer_size 64k;
+    client_max_body_size 0;
+    location /.well-known/acme-challenge/ { root ${XH_ACME_ROOT}; }
+    location ${p} {
+        proxy_pass http://127.0.0.1:${port};
+        proxy_http_version 1.1;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_buffering off;
+        proxy_request_buffering off;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+    }
+EOF
+  if [[ "$theme" == "none" ]]; then
+    echo "    location / { return 404; }"
+  else
+    cat <<EOF
+    error_page 404 /404.html;
+    location / {
+        root /var/www/${d};
+        index index.html;
+        try_files \$uri \$uri/ =404;
+    }
+EOF
+  fi
+  echo "}"
+}
+
+_xh_nginx_reload() {
+  if systemctl is-active --quiet nginx 2>/dev/null; then
+    systemctl reload nginx
+  else
+    systemctl enable nginx >/dev/null 2>&1 || true
+    systemctl restart nginx
+  fi
+}
+
+_xh_backup_conf() {
+  # копия перед каждой перезагрузкой: /var/lib/gorecshit/xhttp-backups/DOMAIN.conf.<время>
+  local conf="$1" d="$2" dst
+  [[ -f "$conf" ]] || return 0
+  mkdir -p "$XH_BACKUP_DIR"
+  dst="${XH_BACKUP_DIR}/${d}.conf.$(date +%Y%m%d-%H%M%S-%N).$$"
+  cp -a "$conf" "$dst"
+  if [[ -n "${BACKUP_DIR:-}" && -d "${BACKUP_DIR}" ]]; then backup_file "$conf"; fi
+  # храним последние 10 копий
+  find "$XH_BACKUP_DIR" -maxdepth 1 -type f -name "${d}.conf.*" -printf '%T@ %p\n' 2>/dev/null \
+    | sort -rn | awk 'NR > 10 { print $2 }' | xargs -r rm -f --
+  printf '%s' "$dst"
+}
+
+_xh_apply_conf() {
+  # _xh_apply_conf DOMAIN CONTENT — бэкап → запись → nginx -t → reload; при ошибке откат
+  local d="$1" content="$2" conf bak="" tmp had=0
+  conf="$(_xh_conf_file "$d")"
+  [[ -f "$conf" ]] && had=1
+  bak="$(_xh_backup_conf "$conf" "$d")"
+  tmp="$(dirname "$conf")/.${d}.conf.tmp.$$"
+  printf '%s\n' "$content" >"$tmp"
+  chmod 644 "$tmp"
+  mv -f "$tmp" "$conf"
+  if ! nginx -t >/dev/null 2>&1; then
+    err "nginx -t не прошёл — возвращаю прежний конфиг:"
+    nginx -t 2>&1 | tail -6 >&2
+    if [[ "$had" -eq 1 && -n "$bak" ]]; then cp -a "$bak" "$conf"; else rm -f "$conf"; fi
+    if nginx -t >/dev/null 2>&1; then _xh_nginx_reload >/dev/null 2>&1 || true; fi
+    return 1
+  fi
+  if ! _xh_nginx_reload; then
+    err "nginx не перезагрузился — возвращаю прежний конфиг (journalctl -u nginx)"
+    if [[ "$had" -eq 1 && -n "$bak" ]]; then cp -a "$bak" "$conf"; else rm -f "$conf"; fi
+    if nginx -t >/dev/null 2>&1; then _xh_nginx_reload >/dev/null 2>&1 || true; fi
+    return 1
+  fi
+  ok "nginx: ${conf} применён (nginx -t OK${bak:+, бэкап ${bak}})"
+}
+
+_xh_codename() {
+  local c=""
+  # shellcheck disable=SC1091
+  c="$(. /etc/os-release 2>/dev/null; printf '%s' "${VERSION_CODENAME:-${UBUNTU_CODENAME:-}}")"
+  [[ -n "$c" ]] || c="$(lsb_release -cs 2>/dev/null || true)"
+  printf '%s' "$c"
+}
+
+_xh_setup_nginx_org_repo() {
+  # официальный репозиторий nginx.org (stable); rc 1 — не получилось (используем пакет дистрибутива)
+  local id="" code key=/usr/share/keyrings/nginx-archive-keyring.gpg list=/etc/apt/sources.list.d/nginx.list
+  local pin=/etc/apt/preferences.d/99nginx tmpk
+  # shellcheck disable=SC1091
+  id="$(. /etc/os-release 2>/dev/null; printf '%s' "${ID:-}")"
+  case "$id" in debian|ubuntu) ;; *) warn "nginx.org: ОС «${id:-?}» не Debian/Ubuntu — ставлю nginx из дистрибутива"; return 1 ;; esac
+  code="$(_xh_codename)"
+  [[ -n "$code" ]] || { warn "nginx.org: не определён codename ОС"; return 1; }
+  if ! curl -fsS --connect-timeout 8 --max-time 20 -o /dev/null "https://nginx.org/packages/${id}/dists/${code}/Release"; then
+    warn "nginx.org не публикует пакеты для ${id} ${code} — ставлю nginx из дистрибутива"
+    return 1
+  fi
+  local kr="debian-archive-keyring"; [[ "$id" == ubuntu ]] && kr="ubuntu-keyring"
+  apt_get_retry install -y -qq curl gnupg2 ca-certificates lsb-release "$kr" >/dev/null 2>&1 || true
+  tmpk="$(mktemp)"
+  if ! curl -fsS --connect-timeout 8 --max-time 30 https://nginx.org/keys/nginx_signing.key | gpg --dearmor >"$tmpk" 2>/dev/null; then
+    rm -f "$tmpk"; warn "nginx.org: не удалось скачать ключ"; return 1
+  fi
+  if ! gpg --dry-run --quiet --no-keyring --import --import-options import-show "$tmpk" 2>/dev/null | tr -d ' ' | grep -q "$XH_NGINX_KEY_FPR"; then
+    rm -f "$tmpk"; err "nginx.org: отпечаток ключа не совпал с ${XH_NGINX_KEY_FPR} — репозиторий не подключаю"; return 1
+  fi
+  backup_file "$key"; backup_file "$list"; backup_file "$pin"
+  install -m 0644 "$tmpk" "$key"; rm -f "$tmpk"
+  printf 'deb [signed-by=%s] https://nginx.org/packages/%s %s nginx\n' "$key" "$id" "$code" >"$list"
+  printf 'Package: *\nPin: origin nginx.org\nPin: release o=nginx\nPin-Priority: 900\n' >"$pin"
+  ok "Подключён репозиторий nginx.org (stable) для ${id} ${code}, ключ ${XH_NGINX_KEY_FPR}"
+}
+
+_xh_install_packages() {
+  export DEBIAN_FRONTEND=noninteractive
+  if command -v nginx >/dev/null 2>&1; then
+    log "nginx уже установлен: $(nginx -v 2>&1 | sed 's/^nginx version: //') — не переустанавливаю"
+  else
+    apt_get_retry update -qq || warn "apt-get update не прошёл (продолжаю)"
+    if _xh_setup_nginx_org_repo; then
+      apt_get_retry update -qq || warn "apt-get update не прошёл (продолжаю)"
+    fi
+    if ! apt_get_retry install -y -qq nginx; then
+      err "Не удалось установить nginx"; return 1
+    fi
+    ok "Установлен nginx $(nginx -v 2>&1 | sed 's/^nginx version: //')"
+    systemctl enable --now nginx >/dev/null 2>&1 || true
+  fi
+  if ! command -v certbot >/dev/null 2>&1; then
+    apt_get_retry install -y -qq certbot || { err "Не удалось установить certbot"; return 1; }
+    ok "Установлен certbot"
+  fi
+  if ! _site_nginx_ge_1251; then
+    warn "nginx старше 1.25.1: вместо «http2 on;» будет «listen 443 ssl http2;» (работает так же)"
+  fi
+  if [[ ! -d /etc/nginx/conf.d ]] || ! grep -RqsE 'include[[:space:]]+/etc/nginx/conf\.d/\*\.conf' /etc/nginx/nginx.conf; then
+    err "nginx.conf не подключает /etc/nginx/conf.d/*.conf — нестандартный nginx, не трогаю"
+    return 1
+  fi
+  # стандартные «Welcome to nginx» не должны торчать на IP ноды
+  if [[ -f /etc/nginx/conf.d/default.conf ]] && grep -qs 'server_name[[:space:]]\+localhost' /etc/nginx/conf.d/default.conf \
+     && grep -qs '/usr/share/nginx/html' /etc/nginx/conf.d/default.conf; then
+    backup_file /etc/nginx/conf.d/default.conf
+    mkdir -p "$XH_BACKUP_DIR"; cp -a /etc/nginx/conf.d/default.conf "${XH_BACKUP_DIR}/default.conf.nginx-org"
+    rm -f /etc/nginx/conf.d/default.conf
+    log "Убран стандартный default.conf nginx.org (копия: ${XH_BACKUP_DIR}/default.conf.nginx-org)"
+  fi
+  if [[ -e /etc/nginx/sites-enabled/default ]] && grep -qs 'Default server configuration' /etc/nginx/sites-enabled/default; then
+    backup_file /etc/nginx/sites-enabled/default
+    rm -f /etc/nginx/sites-enabled/default
+    log "Убран стандартный sites-enabled/default (бэкап в ${BACKUP_DIR:-?})"
+  fi
+}
+
+_xh_pick_theme() {
+  # интерактивный выбор: none / random / тема → XH_THEME
+  local ans="" t n=0
+  local -a list=()
+  echo "Сайт на / (что увидит браузер или сканер по адресу https://домен/):"
+  echo "  0) без сайта — 404 (как у ноды «Turkey»)"
+  for t in $SITE_THEMES; do
+    n=$((n + 1)); list+=("$t")
+    printf '  %d) %-10s — %s\n' "$n" "$t" "$(_site_theme_title "$t")"
+  done
+  echo "  r) случайный шаблон"
+  while true; do
+    prompt_user "Выбор [0-${n}/r] (Enter = 0): " ans
+    ans="$(tr -d ' \r' <<<"$ans")"
+    case "$ans" in
+      ""|0) XH_THEME="none"; return 0 ;;
+      r|R|к|К) XH_THEME="random"; return 0 ;;
+    esac
+    if [[ "$ans" =~ ^[0-9]+$ && "$ans" -ge 1 && "$ans" -le "$n" ]]; then
+      XH_THEME="${list[$((ans - 1))]}"; return 0
+    fi
+    if _xh_valid_theme "$ans"; then XH_THEME="$ans"; return 0; fi
+    warn "Нет такого пункта: ${ans}"
+  done
+}
+
+_xh_site_deploy() {
+  # _xh_site_deploy DOMAIN THEME SEED — генерирует /var/www/DOMAIN; печатает выбранную тему в XH_THEME_DONE
+  local d="$1" theme="$2" seed="$3" root="/var/www/$1" newroot
+  XH_THEME_DONE="none"
+  [[ "$theme" == "none" ]] && return 0
+  newroot="${root}.new.$$"
+  rm -rf "$newroot"
+  mkdir -p "$(dirname "$root")" 2>/dev/null || true
+  if ! site_generate "$newroot" "$d" "$theme" "$seed" || [[ ! -s "${newroot}/index.html" || ! -s "${newroot}/404.html" ]]; then
+    err "Не удалось сгенерировать сайт в ${newroot} — сайт не меняю"
+    rm -rf "$newroot"; return 1
+  fi
+  if site_forbidden_scan -r "$newroot" >/dev/null; then
+    err "Генератор выдал запрещённое слово — сайт не публикую"
+    rm -rf "$newroot"; return 1
+  fi
+  chmod -R a+rX "$newroot"
+  if [[ -d "$root" ]]; then
+    rm -rf "${root}.prev"
+    mv "$root" "${root}.prev" || { err "Не удалось переместить ${root}"; rm -rf "$newroot"; return 1; }
+  fi
+  if ! mv "$newroot" "$root"; then
+    err "Не удалось опубликовать сайт в ${root}"
+    [[ -d "${root}.prev" ]] && mv "${root}.prev" "$root"
+    rm -rf "$newroot"; return 1
+  fi
+  XH_THEME_DONE="$SITE_GEN_THEME"
+  ok "Сайт: шаблон ${SITE_GEN_THEME} ($(_site_theme_title "$SITE_GEN_THEME")), «${SITE_G_BRAND}» → ${root}"
+}
+
+_xh_site_restore_prev() {
+  local root="/var/www/$1"
+  if [[ -d "${root}.prev" ]]; then rm -rf "$root"; mv "${root}.prev" "$root"; fi
+}
+
+_xh_write_state() {
+  # _xh_write_state DOMAIN PATH PORT THEME SEED EMAIL
+  local f
+  f="$(_xh_state_file "$1")"
+  mkdir -p "$XH_STATE_DIR"
+  {
+    echo "# Managed by ${SCRIPT_NAME} ${VERSION} — VLESS XHTTP через nginx+TLS"
+    echo "XH_DOMAIN=$1"
+    echo "XH_PATH=$2"
+    echo "XH_PORT=$3"
+    echo "XH_THEME=$4"
+    echo "XH_SEED=$5"
+    echo "XH_EMAIL=$6"
+    echo "XH_VERSION=${VERSION}"
+  } >"$f"
+  chmod 600 "$f"
+}
+
+_xh_profile_json() {
+  # _xh_profile_json PATH PORT — inbound профиля Remnawave (компактно)
+  printf '{"tag":"VLESS_XHTTP_NGINX","listen":"127.0.0.1","port":%s,"protocol":"vless","settings":{"clients":[],"decryption":"none"},"sniffing":{"enabled":true,"routeOnly":true,"destOverride":["http","tls","quic"]},"streamSettings":{"network":"xhttp","security":"none","xhttpSettings":{"mode":"packet-up","path":"%s","extra":%s}}}' \
+    "$2" "$1" "$XH_EXTRA"
+}
+
+_xh_host_json() {
+  # _xh_host_json DOMAIN PATH — хост Remnawave (компактно)
+  printf '{"remark":"XHTTP %s","address":"%s","port":443,"path":"%s","sni":"%s","host":"%s","securityLayer":"TLS","alpn":"h2,http/1.1","fingerprint":"firefox","xhttpExtraParams":%s}' \
+    "$1" "$1" "$2" "$1" "$1" "$XH_EXTRA"
+}
+
+_xh_pretty() {
+  if command -v jq >/dev/null 2>&1; then jq . 2>/dev/null || cat; else cat; echo; fi
+}
+
+_xh_print_panel_json() {
+  # _xh_print_panel_json DOMAIN PATH PORT [save=1]
+  local d="$1" p="$2" port="$3" save="${4:-1}" prof host pf hf
+  prof="$(_xh_profile_json "$p" "$port")"
+  host="$(_xh_host_json "$d" "$p")"
+  echo
+  menu_sep
+  printf '%b📋 Remnawave: что вставить в панель%b\n' "${C_BOLD}" "${C_RESET}"
+  echo "1) Config Profiles → профиль ноды → inbounds → добавить этот inbound"
+  echo "   (Xray слушает только 127.0.0.1:${port}, снаружи его видит лишь nginx):"
+  printf '%s' "$prof" | _xh_pretty
+  echo
+  echo "2) Hosts → новый хост: inbound VLESS_XHTTP_NGINX, Security Layer = TLS, ALPN h2,http/1.1,"
+  echo "   fingerprint firefox, xhttp extra (xhttpExtraParams) — как ниже:"
+  printf '%s' "$host" | _xh_pretty
+  echo
+  echo "3) Привяжите хост к ноде: Hosts → хост → Nodes → отметьте эту ноду (иначе он не попадёт в подписку)."
+  echo "Важно: path в профиле, в хосте и в nginx (location ${p}) должен совпадать — сейчас ${p}."
+  echo "Важно: облако Cloudflare у ${d} — только серое (DNS only). Оранжевое ломает ping/подключение."
+  echo "Параметры «OBHOD BS1» (/api/cart/sync, tokenish padding, cookie session) не используйте — с ними ломался ping."
+  if [[ "$save" -eq 1 && "${DRY_RUN:-0}" -eq 0 ]]; then
+    pf="$(_xh_profile_file "$d")"; hf="$(_xh_host_file "$d")"
+    mkdir -p "$XH_STATE_DIR"
+    printf '%s' "$prof" | _xh_pretty >"$pf"
+    printf '%s' "$host" | _xh_pretty >"$hf"
+    chmod 600 "$pf" "$hf"
+    ok "JSON сохранён: ${pf} и ${hf}"
+  fi
+  menu_sep
+}
+
+_xh_prompt_domain() {
+  # XH_DOMAIN ← ввод; повтор при IP/некорректном; пустой ввод — отмена
+  local d=""
+  while true; do
+    prompt_user 'Домен для XHTTP (поддомен, например xh.example.com; Enter — отмена): ' d
+    d="$(_site_normalize_domain_input "$d")"
+    [[ -n "$d" ]] || return 1
+    if _site_input_is_ip "$d"; then _site_ip_hint; continue; fi
+    if ! _site_valid_domain "$d"; then
+      err "Некорректный домен: ${d} (нужно вида xh.example.com; кириллицу — в punycode xn--…)"
+      continue
+    fi
+    XH_DOMAIN="$d"
+    return 0
+  done
+}
+
+_xh_check_ports() {
+  # rc 1 — конфликт, который ломает Xray или nginx
+  local o np
+  o="$(_site_port_owner 443)"
+  if [[ -n "$o" && "$o" != nginx* ]]; then
+    err "443 занят «${o}». Этот режим ставит nginx на публичный 443 (TLS), Xray остаётся на 127.0.0.1:${XH_PORT}."
+    err "Если это Xray (REALITY на 443) — уберите inbound на 443 из профиля этой ноды или используйте другую ноду."
+    return 1
+  fi
+  o="$(_site_port_owner 80)"
+  if [[ -n "$o" && "$o" != nginx* ]]; then
+    err "80 занят «${o}» — он нужен nginx для Let's Encrypt (HTTP-01) и редиректа на https"
+    return 1
+  fi
+  np="$(_xh_node_port)"
+  if [[ -n "$np" && "$np" == "$XH_PORT" ]]; then
+    err "Порт ${XH_PORT} — это NODE_PORT remnanode. Выберите другой локальный порт Xray."
+    return 1
+  fi
+  o="$(_site_port_owner "$XH_PORT")"
+  if [[ -n "$o" ]] && ! _site_xray_proc "$o"; then
+    err "Порт ${XH_PORT} занят «${o}», а не Xray — выберите другой (--xhttp-port)"
+    return 1
+  fi
+  if [[ -f "$SITE_NGINX_CONF" ]] && grep -qE "server_name[[:space:]]+([^;]*[[:space:]])?${XH_DOMAIN//./\\.}([[:space:]]|;)" "$SITE_NGINX_CONF"; then
+    err "Домен ${XH_DOMAIN} уже занят сайтом-маскировкой REALITY (${SITE_NGINX_CONF}). Для XHTTP нужен отдельный поддомен."
+    return 1
+  fi
+  return 0
+}
+
+xhttp_nginx_setup() {
+  step "VLESS XHTTP через nginx + TLS (прямое подключение, без CDN) — как нода «🇹🇷 Turkey»"
+  echo "Схема: клиент → TLS 443 → nginx (сертификат Let's Encrypt) → location PATH → Xray 127.0.0.1:PORT (xhttp, security none)."
+  echo "REALITY здесь не нужен. Cloudflare — только серое облако (DNS only)."
+  local inter=0
+  if [[ "${CLI_ASSUME_YES:-0}" -eq 0 ]] && _tty_usable; then inter=1; fi
+  if [[ "$(id -u)" -ne 0 && "${DRY_RUN:-0}" -eq 0 ]]; then err "Нужен root: sudo gorecshit --xhttp-nginx"; return 1; fi
+  if [[ "$inter" -eq 0 && "${CLI_ASSUME_YES:-0}" -eq 0 && "${DRY_RUN:-0}" -eq 0 ]]; then
+    err "Нет терминала для вопросов: запустите в TTY или добавьте --yes (согласие на установку nginx/certbot и выпуск сертификата)"
+    return 1
+  fi
+
+  # --- 1) домен ---
+  if [[ -n "$XH_DOMAIN" ]]; then
+    XH_DOMAIN="$(_site_normalize_domain_input "$XH_DOMAIN")"
+    if _site_input_is_ip "$XH_DOMAIN"; then
+      _site_ip_hint; XH_DOMAIN=""
+      [[ "$inter" -eq 1 ]] || return 1
+    elif ! _site_valid_domain "$XH_DOMAIN"; then
+      err "Некорректный домен: ${XH_DOMAIN}"; XH_DOMAIN=""
+      [[ "$inter" -eq 1 ]] || return 1
+    fi
+  fi
+  if [[ -z "$XH_DOMAIN" ]]; then
+    if [[ "$inter" -eq 0 ]]; then
+      err "Нужен домен: gorecshit --xhttp-nginx --xhttp-domain xh.example.com [--xhttp-path /xh] [--xhttp-port 10000]"
+      return 1
+    fi
+    echo "Нужен поддомен с A-записью на IP этой ноды. В Cloudflare — серое облако (DNS only): оранжевое ломает ping."
+    _xh_prompt_domain || { warn "Отменено"; return 1; }
+  fi
+  if LC_ALL=C grep -qiE "$SITE_DOMAIN_FORBIDDEN_RE" <<<"$XH_DOMAIN"; then
+    warn "В домене ${XH_DOMAIN} есть «$(LC_ALL=C grep -oiE "$SITE_DOMAIN_FORBIDDEN_RE" <<<"$XH_DOMAIN" | head -1)» — SNI и сертификат (CT-логи) видны всем, нейтральное имя надёжнее."
+  fi
+  warn "Cloudflare: облако у ${XH_DOMAIN} должно быть СЕРЫМ (DNS only). Оранжевый прокси ломает ping и XHTTP."
+  local pub4="" pub6=""
+  if [[ "$XH_SKIP_DNS" -eq 1 ]]; then
+    warn "Проверка DNS пропущена (--xhttp-skip-dns-check)"
+  elif [[ "${DRY_RUN:-0}" -eq 0 ]]; then
+    while true; do
+      pub4="$(_audit_detect_public_ipv4 2>/dev/null || true)"
+      pub6="$(_audit_detect_public_ipv6 2>/dev/null || true)"
+      if _site_check_dns "$XH_DOMAIN" "$pub4" "$pub6"; then break; fi
+      if [[ "$inter" -eq 1 ]]; then
+        local a=""
+        prompt_user "A-запись ${XH_DOMAIN} не на ${pub4:-этот сервер}. [r] проверить снова / [n] другой домен / [0] отмена: " a
+        case "$a" in
+          n|N|т|Т) _xh_prompt_domain || { warn "Отменено"; return 1; } ;;
+          0) warn "Отменено"; return 1 ;;
+          *) sleep 3 ;;
+        esac
+      else
+        err "Исправьте DNS и повторите (или --xhttp-skip-dns-check)"
+        return 1
+      fi
+    done
+  fi
+
+  # --- 2) путь, порт, NODE_PORT ---
+  local ans="" np
+  if [[ -z "$XH_PATH_SET" && "$inter" -eq 1 ]]; then
+    while true; do
+      prompt_user "Путь XHTTP (Enter = ${XH_PATH}): " ans
+      ans="$(tr -d ' \r' <<<"$ans")"
+      [[ -z "$ans" ]] && break
+      [[ "$ans" == /* ]] || ans="/${ans}"
+      if _xh_valid_path "$ans"; then XH_PATH="$ans"; break; fi
+      warn "Путь вида /xh или /api/x (латиница, цифры, . _ ~ -)"
+    done
+  fi
+  if [[ -z "$XH_PORT_SET" && "$inter" -eq 1 ]]; then
+    while true; do
+      prompt_user "Локальный порт Xray (Enter = ${XH_PORT}): " ans
+      ans="$(tr -d ' \r' <<<"$ans")"
+      [[ -z "$ans" ]] && break
+      if is_port "$ans" && [[ "$ans" != 80 && "$ans" != 443 ]]; then XH_PORT="$ans"; break; fi
+      warn "Порт 1–65535, не 80/443"
+    done
+  fi
+  np="$(_xh_node_port)"
+  if [[ -n "$np" ]]; then
+    log "NODE_PORT remnanode: ${np} (не меняется; панель ↔ нода как было)"
+  else
+    log "NODE_PORT: /opt/remnanode/.env не найден — ничего не меняю"
+  fi
+  if [[ "${DRY_RUN:-0}" -eq 0 ]]; then
+    _xh_check_ports || return 1
+  fi
+
+  # --- сайт на / ---
+  if [[ -z "$XH_THEME" ]]; then
+    if [[ "$inter" -eq 1 ]]; then
+      prompt_user "Сайт на «/»: [1] выбрать шаблон сейчас / [2] позже (пока 404; потом: gorecshit --xhttp-site) [2]: " ans
+      if [[ "$ans" == 1 ]]; then _xh_pick_theme; else XH_THEME="none"; fi
+    else
+      XH_THEME="none"
+    fi
+  fi
+  local seed="${XH_SEED:-}"
+  [[ -n "$seed" ]] || seed="$(_site_random_seed)"
+
+  echo
+  log "Домен ${XH_DOMAIN} · path ${XH_PATH} → 127.0.0.1:${XH_PORT} · сайт: ${XH_THEME} · конфиг $(_xh_conf_file "$XH_DOMAIN")"
+  if [[ "$inter" -eq 1 && "${DRY_RUN:-0}" -eq 0 ]]; then
+    prompt_user 'Продолжить? [Y/n] ' ans
+    if [[ "$ans" =~ ^[NnНн] ]]; then warn "Отменено"; return 1; fi
+  fi
+
+  if [[ "${DRY_RUN:-0}" -eq 1 ]]; then
+    printf '%b[DRY]%b nginx (nginx.org stable) + certbot; certbot --webroot -w %s -d %s --deploy-hook "systemctl reload nginx"; UFW 80/443 при необходимости\n' \
+      "${C_YEL}" "${C_RESET}" "$XH_ACME_ROOT" "$XH_DOMAIN"
+    echo "[DRY] $(_xh_conf_file "$XH_DOMAIN"):"
+    _xh_render_conf "$XH_DOMAIN" "$XH_PATH" "$XH_PORT" full "$([[ "$XH_THEME" == none ]] && echo none || echo site)"
+    _xh_print_panel_json "$XH_DOMAIN" "$XH_PATH" "$XH_PORT" 0
+    return 0
+  fi
+
+  # --- 3) пакеты ---
+  _xh_install_packages || return 1
+
+  local conf live="/etc/letsencrypt/live/${XH_DOMAIN}" conf_created=0 cert_new=0 ufw80=0 ufw443=0
+  conf="$(_xh_conf_file "$XH_DOMAIN")"
+  [[ -e "$conf" ]] || conf_created=1
+  if [[ -e "$conf" ]] && ! grep -qs "Managed by ${SCRIPT_NAME}" "$conf"; then
+    warn "${conf} уже существует (не наш) — сохраняю копию и перезаписываю"
+  fi
+  mkdir -p "${XH_ACME_ROOT}/.well-known/acme-challenge"
+
+  # UFW: 80 нужен для HTTP-01 (правило добавляется в user-rules, порядок scanner-block → ufw не меняется)
+  if _site_ufw_active && ! _site_ufw_has_public 80; then
+    ufw allow 80/tcp comment 'gorecshit-xhttp-80' >/dev/null 2>&1 && ufw80=1
+    [[ "$ufw80" -eq 1 ]] && ok "UFW: открыт 80/tcp (Let's Encrypt + редирект)"
+  fi
+
+  # --- 4) сертификат ---
+  if [[ ! -s "${live}/fullchain.pem" ]] || ! openssl x509 -checkend $((30 * 86400)) -noout -in "${live}/fullchain.pem" >/dev/null 2>&1; then
+    if ! _xh_apply_conf "$XH_DOMAIN" "$(_xh_render_conf "$XH_DOMAIN" "$XH_PATH" "$XH_PORT" acme none)"; then
+      return 1
+    fi
+    [[ -s "${live}/fullchain.pem" ]] || cert_new=1
+    local -a xh_mail=(--register-unsafely-without-email)
+    [[ -n "$XH_EMAIL" ]] && xh_mail=(--email "$XH_EMAIL")
+    log "Выпуск сертификата Let's Encrypt для ${XH_DOMAIN} (HTTP-01, webroot ${XH_ACME_ROOT})…"
+    certbot certonly --webroot -w "$XH_ACME_ROOT" -d "$XH_DOMAIN" --cert-name "$XH_DOMAIN" \
+      --non-interactive --agree-tos "${xh_mail[@]}" --keep-until-expiring \
+      --deploy-hook 'systemctl reload nginx' 2>&1 | tail -15 || true
+    if [[ ! -s "${live}/fullchain.pem" ]]; then
+      err "Сертификат не выпущен. Частые причины: A-запись не на этот IP, оранжевое облако Cloudflare, 80/tcp закрыт у хостера, лимит Let's Encrypt."
+      err "Лог: /var/log/letsencrypt/letsencrypt.log"
+      if [[ "$conf_created" -eq 1 ]]; then
+        rm -f "$conf"
+        if nginx -t >/dev/null 2>&1; then _xh_nginx_reload >/dev/null 2>&1 || true; fi
+      fi
+      if [[ "$ufw80" -eq 1 ]]; then ufw --force delete allow 80/tcp >/dev/null 2>&1 || true; fi
+      return 1
+    fi
+    ok "Сертификат: ${live}/fullchain.pem (до $(openssl x509 -enddate -noout -in "${live}/fullchain.pem" | cut -d= -f2))"
+  else
+    ok "Сертификат для ${XH_DOMAIN} уже есть и действует > 30 дней — использую его"
+  fi
+  mkdir -p "$(dirname "$XH_HOOK")"
+  backup_file "$XH_HOOK"
+  printf '#!/bin/bash\n# Managed by %s %s — reload nginx after renewal (XHTTP)\nnginx -t >/dev/null 2>&1 && systemctl reload nginx\n' "$SCRIPT_NAME" "$VERSION" >"$XH_HOOK"
+  chmod 755 "$XH_HOOK"
+  if systemctl list-unit-files certbot.timer 2>/dev/null | grep -q certbot.timer; then
+    systemctl enable --now certbot.timer >/dev/null 2>&1 || true
+    ok "Автопродление: certbot.timer + deploy-hook (systemctl reload nginx)"
+  elif [[ ! -f /etc/cron.d/certbot && ! -f /etc/cron.d/gorecshit-certbot ]]; then
+    printf '# Managed by %s\n17 3,15 * * * root certbot renew -q\n' "$SCRIPT_NAME" >/etc/cron.d/gorecshit-certbot
+    ok "Автопродление: /etc/cron.d/gorecshit-certbot + deploy-hook"
+  fi
+
+  # --- 6) сайт ---
+  if ! _xh_site_deploy "$XH_DOMAIN" "$XH_THEME" "$seed"; then
+    warn "Сайт не сгенерирован — на / будет 404"
+    XH_THEME_DONE="none"
+  fi
+
+  # --- 5) полный конфиг ---
+  if ! _xh_apply_conf "$XH_DOMAIN" "$(_xh_render_conf "$XH_DOMAIN" "$XH_PATH" "$XH_PORT" full "$XH_THEME_DONE")"; then
+    _xh_site_restore_prev "$XH_DOMAIN"
+    return 1
+  fi
+  rm -rf "/var/www/${XH_DOMAIN}.prev"
+
+  # --- 7) UFW 443 ---
+  if _site_ufw_active && ! _site_ufw_has_public 443; then
+    ufw allow 443/tcp comment 'gorecshit-xhttp-443' >/dev/null 2>&1 && ufw443=1
+    [[ "$ufw443" -eq 1 ]] && ok "UFW: открыт 443/tcp"
+  fi
+
+  _xh_write_state "$XH_DOMAIN" "$XH_PATH" "$XH_PORT" "$XH_THEME_DONE" "$seed" "$XH_EMAIL"
+
+  # --- откат ---
+  local rb
+  rb="$(printf 'XH_RB_DOMAIN=%q\n' "$XH_DOMAIN")"
+  if [[ "$conf_created" -eq 1 ]]; then
+    rb+=$'\n'"rm -f $(printf '%q' "$conf") $(printf '%q' "$(_xh_state_file "$XH_DOMAIN")")"
+    # shellcheck disable=SC2016
+    rb+=$'\n''rm -rf "/var/www/${XH_RB_DOMAIN}"'
+  fi
+  # shellcheck disable=SC2016
+  [[ "$cert_new" -eq 1 ]] && rb+=$'\n''certbot delete --cert-name "$XH_RB_DOMAIN" --non-interactive >/dev/null 2>&1 || true'
+  [[ "$ufw80" -eq 1 ]] && rb+=$'\n''command -v ufw >/dev/null && ufw --force delete allow 80/tcp >/dev/null 2>&1 || true'
+  [[ "$ufw443" -eq 1 ]] && rb+=$'\n''command -v ufw >/dev/null && ufw --force delete allow 443/tcp >/dev/null 2>&1 || true'
+  rb+=$'\n''nginx -t >/dev/null 2>&1 && systemctl reload nginx 2>/dev/null || true'
+  _rb_append_block "gorecshit-xhttp-${XH_DOMAIN}" "$rb"
+
+  # --- самопроверка (локально, через 127.0.0.1) ---
+  local c1 c2
+  c1="$(curl -sk -o /dev/null -w '%{http_code}' --connect-timeout 4 --max-time 8 --resolve "${XH_DOMAIN}:443:127.0.0.1" "https://${XH_DOMAIN}/" 2>/dev/null || true)"
+  c2="$(curl -sk -o /dev/null -w '%{http_code}' --connect-timeout 4 --max-time 8 --resolve "${XH_DOMAIN}:443:127.0.0.1" "https://${XH_DOMAIN}${XH_PATH}/" 2>/dev/null || true)"
+  log "Самопроверка: https://${XH_DOMAIN}/ → ${c1:-нет ответа} (ожидается $([[ "$XH_THEME_DONE" == none ]] && echo 404 || echo 200)); ${XH_PATH} → ${c2:-нет ответа} (502 — Xray ещё не слушает 127.0.0.1:${XH_PORT}: добавьте inbound в профиль)"
+  _xh_print_panel_json "$XH_DOMAIN" "$XH_PATH" "$XH_PORT" 1
+  ok "Готово. Сменить сайт на /: gorecshit --xhttp-site   |   JSON ещё раз: gorecshit --xhttp-json"
+}
+
+_xh_select_domain() {
+  # XH_DOMAIN из флага или единственного/выбранного состояния
+  local -a ds=()
+  local d n=0 a=""
+  if [[ -n "$XH_DOMAIN" ]]; then
+    XH_DOMAIN="$(_site_normalize_domain_input "$XH_DOMAIN")"
+    [[ -f "$(_xh_state_file "$XH_DOMAIN")" ]] && return 0
+    err "Для ${XH_DOMAIN} режим XHTTP не установлен (нет $(_xh_state_file "$XH_DOMAIN")) — сначала: gorecshit --xhttp-nginx"
+    return 1
+  fi
+  while IFS= read -r d; do [[ -n "$d" ]] && ds+=("$d"); done < <(_xh_state_domains)
+  if [[ ${#ds[@]} -eq 0 ]]; then
+    err "Режим XHTTP через nginx ещё не установлен — сначала: gorecshit --xhttp-nginx (меню 13)"
+    return 1
+  fi
+  if [[ ${#ds[@]} -eq 1 ]]; then XH_DOMAIN="${ds[0]}"; return 0; fi
+  if [[ "${CLI_ASSUME_YES:-0}" -eq 1 ]] || ! _tty_usable; then
+    err "Несколько доменов XHTTP — укажите: --xhttp-domain ${ds[0]}"
+    return 1
+  fi
+  for d in "${ds[@]}"; do n=$((n + 1)); printf '  %d) %s\n' "$n" "$d"; done
+  prompt_user "Домен [1-${n}]: " a
+  if [[ "$a" =~ ^[0-9]+$ && "$a" -ge 1 && "$a" -le "$n" ]]; then XH_DOMAIN="${ds[$((a - 1))]}"; return 0; fi
+  err "Нет такого пункта"; return 1
+}
+
+xhttp_site_switch() {
+  # меняет только сайт на «/» (шаблон или 404); сертификат, путь, порт, UFW не трогает
+  step "XHTTP: сменить сайт на «/»"
+  if [[ "$(id -u)" -ne 0 && "${DRY_RUN:-0}" -eq 0 ]]; then err "Нужен root: sudo gorecshit --xhttp-site"; return 1; fi
+  _xh_select_domain || return 1
+  local sf p port cur seed
+  sf="$(_xh_state_file "$XH_DOMAIN")"
+  p="$(_xh_state_get "$sf" XH_PATH)"; port="$(_xh_state_get "$sf" XH_PORT)"
+  cur="$(_xh_state_get "$sf" XH_THEME)"; seed="$(_xh_state_get "$sf" XH_SEED)"
+  _xh_valid_path "$p" || { err "В ${sf} некорректный XH_PATH"; return 1; }
+  is_port "$port" || { err "В ${sf} некорректный XH_PORT"; return 1; }
+  log "Домен ${XH_DOMAIN}, сейчас на «/»: ${cur:-none}"
+  if [[ -z "$XH_SITE_SWITCH" ]]; then
+    if [[ "${CLI_ASSUME_YES:-0}" -eq 0 ]] && _tty_usable; then
+      _xh_pick_theme; XH_SITE_SWITCH="$XH_THEME"
+    else
+      err "Укажите шаблон: gorecshit --xhttp-site none|random|<шаблон>  (шаблоны: ${SITE_THEMES})"
+      return 1
+    fi
+  fi
+  # новый случайный / другой шаблон — новый сид, чтобы сайт реально сменился
+  if [[ "$XH_SITE_SWITCH" == "random" || "$XH_SITE_SWITCH" != "$cur" ]]; then seed="$(_site_random_seed)"; fi
+  if [[ "${DRY_RUN:-0}" -eq 1 ]]; then
+    echo "[DRY] $(_xh_conf_file "$XH_DOMAIN") → сайт ${XH_SITE_SWITCH}:"
+    _xh_render_conf "$XH_DOMAIN" "$p" "$port" full "$([[ "$XH_SITE_SWITCH" == none ]] && echo none || echo site)"
+    return 0
+  fi
+  command -v nginx >/dev/null 2>&1 || { err "nginx не установлен"; return 1; }
+  if ! _xh_site_deploy "$XH_DOMAIN" "$XH_SITE_SWITCH" "$seed"; then return 1; fi
+  if ! _xh_apply_conf "$XH_DOMAIN" "$(_xh_render_conf "$XH_DOMAIN" "$p" "$port" full "$XH_THEME_DONE")"; then
+    _xh_site_restore_prev "$XH_DOMAIN"
+    return 1
+  fi
+  rm -rf "/var/www/${XH_DOMAIN}.prev"
+  _xh_write_state "$XH_DOMAIN" "$p" "$port" "$XH_THEME_DONE" "$seed" "$(_xh_state_get "$sf" XH_EMAIL)"
+  if [[ "$XH_THEME_DONE" == none ]]; then
+    ok "На https://${XH_DOMAIN}/ теперь 404 (файлы сайта оставлены в /var/www/${XH_DOMAIN})"
+  else
+    ok "На https://${XH_DOMAIN}/ теперь сайт «${XH_THEME_DONE}». Путь ${p} и Xray не тронуты."
+  fi
+}
+
+xhttp_show_json() {
+  _xh_select_domain || return 1
+  local sf
+  sf="$(_xh_state_file "$XH_DOMAIN")"
+  _xh_print_panel_json "$XH_DOMAIN" "$(_xh_state_get "$sf" XH_PATH)" "$(_xh_state_get "$sf" XH_PORT)" 1
+}
+
+run_xhttp_nginx_only() {
+  # одноразовый запуск из CLI/меню: бэкапы + rollback.sh как у сайта-маскировки
+  if [[ "$(id -u)" -ne 0 && "${DRY_RUN:-0}" -eq 0 ]]; then err "Нужен root: sudo gorecshit --xhttp-nginx"; return 1; fi
+  preflight
+  write_rollback_script
+  if ! xhttp_nginx_setup; then
+    err "XHTTP через nginx не установлен — см. выше (nginx возвращается к прежнему конфигу). Откат запуска: $(rollback_hint_cmd)"
+    return 1
+  fi
+  [[ "${DRY_RUN:-0}" -eq 1 ]] || ok "Откат: $(rollback_hint_cmd)   (или ${BACKUP_DIR}/rollback.sh)"
+}
+
+xhttp_menu() {
+  local c=""
+  while true; do
+    echo
+    printf '%b🚄 VLESS XHTTP через nginx + TLS (без CDN, как «🇹🇷 Turkey»):%b\n' "${C_BOLD}" "${C_RESET}"
+    echo "  1) 🛠  Установить / перенастроить (домен, сертификат, nginx, JSON для панели)"
+    echo "  2) 🌐 Сменить сайт на «/» (шаблон или 404), остальное не трогать"
+    echo "  3) 📋 Показать JSON для панели ещё раз"
+    echo "  0) ← Назад"
+    prompt_user 'Пункт [0-3]: ' c
+    case "$c" in
+      1) run_xhttp_nginx_only || true ;;
+      2) XH_SITE_SWITCH=""; xhttp_site_switch || true ;;
+      3) xhttp_show_json || true ;;
+      0|q|Q|"") return 0 ;;
+      *) warn "Неизвестный пункт: $c" ;;
+    esac
+  done
+}
+
 interactive_menu() {
   local choice=""
   while true; do
@@ -3693,13 +4517,14 @@ interactive_menu() {
     printf '  %b10)%b 🌐 Сайт-маскировка (поддомен + сертификат + сайт для REALITY на 127.0.0.1:9443, 12 шаблонов)\n' "${C_BOLD}" "${C_RESET}"
     printf '  %b11)%b 🧭 Защита от обнаружения: SNI-соседи, новости сайта, «обычный сайт», xhttp/Hysteria2, тест 16 КБ, самопроверка, подписка, нагрузка, ловушка, канарейка, запасная нода\n' "${C_BOLD}" "${C_RESET}"
     printf '  %b12)%b ⚡ Тест скорости интернета на сервере\n' "${C_BOLD}" "${C_RESET}"
+    printf '  %b13)%b 🚄 VLESS XHTTP через nginx + TLS (без CDN, как «🇹🇷 Turkey»)\n' "${C_BOLD}" "${C_RESET}"
     menu_sep
     printf '  %b0)%b 🚪 Выход\n' "${C_BOLD}" "${C_RESET}"
-    printf '%bCLI: gorecshit [--status|--update|--audit|--speedtest|--stealth|--site-domain D|--yes|--modules …]%b\n' "${C_GREY}" "${C_RESET}"
+    printf '%bCLI: gorecshit [--status|--update|--audit|--speedtest|--xhttp-nginx|--stealth|--site-domain D|--yes|--modules …]%b\n' "${C_GREY}" "${C_RESET}"
     if [[ -w /dev/tty ]]; then
-      printf '%bВыберите пункт [0-12]:%b ' "${C_BOLD}" "${C_RESET}" > /dev/tty
+      printf '%bВыберите пункт [0-13]:%b ' "${C_BOLD}" "${C_RESET}" > /dev/tty
     else
-      printf '%bВыберите пункт [0-12]:%b ' "${C_BOLD}" "${C_RESET}"
+      printf '%bВыберите пункт [0-13]:%b ' "${C_BOLD}" "${C_RESET}"
     fi
     read_user_input choice
     case "$choice" in
@@ -3763,6 +4588,9 @@ interactive_menu() {
           if [[ "$stans" =~ ^[FfПп] ]]; then SPEEDTEST_MODE="full"; else SPEEDTEST_MODE="quick"; fi
         fi
         run_speedtest
+        ;;
+      13)
+        xhttp_menu
         ;;
       0|q|Q)
         exit 0
@@ -9943,6 +10771,10 @@ _audit_site_port443() {
     proc="$(sed -n 's/.*users:(("\([^"]*\).*/\1/p' <<<"$line" | head -1 || true)"
     [[ -z "$proc" ]] && continue
     _site_xray_proc "$proc" && continue
+    if [[ "$proc" == nginx* ]] && ! _site_conf_has_public443 && _xh_conf_is_ours_443; then
+      _audit_ok "443 (${addr}) держит nginx режима XHTTP (меню 13) — так и задумано: Xray на 127.0.0.1, без REALITY на 443"
+      continue
+    fi
     if [[ "$proc" == nginx* ]] && _site_conf_has_public443; then
       _audit_err "443 (${addr}) слушает nginx сайта-маскировки (режим public) — профиль ноды с 443 не запустится («address already in use»). Исправить: ${fix}"
     else
@@ -11971,6 +12803,10 @@ main() {
 
   # v2.9.1 speedtest — read-only, до миграций, Xray не трогаем
   if [[ "$DO_SPEEDTEST" -eq 1 ]]; then run_speedtest || exit $?; exit 0; fi
+  # v2.10.0 VLESS XHTTP через nginx + TLS
+  if [[ "$DO_XHTTP_NGINX" -eq 1 ]]; then run_xhttp_nginx_only || exit 1; exit 0; fi
+  if [[ "$DO_XHTTP_SITE" -eq 1 ]]; then xhttp_site_switch || exit 1; exit 0; fi
+  if [[ "$DO_XHTTP_JSON" -eq 1 ]]; then xhttp_show_json || exit 1; exit 0; fi
 
   # v2.9.0 one-shot инструменты (до миграций: ничего лишнего на живой ноде не запускают)
   if [[ "$DO_FIND_SNI" -eq 1 ]]; then run_find_sni; exit $?; fi

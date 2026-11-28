@@ -2,7 +2,7 @@
 
 Однокомандное hardening-окружение для **нод Remnawave** (Debian 11+ / Ubuntu 20.04+).
 
-**Версия: 2.9.1**
+**Версия: 2.10.0**
 
 📍 **[Карта: как вычисляют VPN-ноду и что закрывает gorecshit](docs/detection-vectors.md)** — активное зондирование, DPI, Shodan/Censys, порты, IPv6, PTR, abuse и т.д.
 
@@ -28,7 +28,7 @@
 14. **Egress guard** (v2.6.0, по умолчанию вкл., `--no-egress-guard`) — исходящий **TCP 25** (SMTP) → REJECT с хоста и из Docker (IPv4+IPv6), чтобы через ноду нельзя было слать спам и хостер не получал abuse-жалобы. Порты: `--egress-block-ports 25,465,587`. Также режутся исходящие ICMP port/proto-unreachable и time-exceeded (PMTU frag-needed/packet-too-big **не** трогаются). Рекомендация (в панели): routing `bittorrent → blackhole`.
 15. **IPv6 = IPv4** (v2.6.0) — UFW `IPV6=yes`, ping6 DROP, DOCKER-USER для NODE_PORT и по v6; публичные `ALLOW Anywhere` для NODE_PORT удаляются (кроме семейства, где есть живое соединение не с панели).
 16. **Декой :80** (опционально, `--decoy-web` / вопрос y/N) — только если уже есть nginx, 80 свободен и REALITY на 443: `301 → https` как у обычного сайта; иначе только рекомендация.
-17. **`--check` / `--rollback` / `--status` / `--version` / `--refresh-lists` / `--dpi-check` / `--audit` / `--speedtest` / `--stealth` / `--update` / `--fix-boot` / `--site-fix-443` / `--no-upgrade`**.
+17. **`--check` / `--rollback` / `--status` / `--version` / `--refresh-lists` / `--dpi-check` / `--audit` / `--speedtest` / `--xhttp-nginx` / `--stealth` / `--update` / `--fix-boot` / `--site-fix-443` / `--no-upgrade`**.
 
 ## Меню (TTY)
 
@@ -48,10 +48,11 @@
   10) 🌐 Сайт-маскировка (поддомен + сертификат + сайт, 12 шаблонов)
   11) 🧭 Защита от обнаружения: SNI-соседи, новости сайта, «обычный сайт», xhttp/Hysteria2, тест 16 КБ, …
   12) ⚡ Тест скорости интернета на сервере
+  13) 🚄 VLESS XHTTP через nginx + TLS (без CDN, как «🇹🇷 Turkey»)
 ────────────────────────────────────────
   0) 🚪 Выход
-CLI: gorecshit [--status|--update|--audit|--speedtest|--stealth|--site-domain D|--yes|--modules …]
-Выберите пункт [0-12]:
+CLI: gorecshit [--status|--update|--audit|--speedtest|--xhttp-nginx|--stealth|--site-domain D|--yes|--modules …]
+Выберите пункт [0-13]:
 ```
 
 ## Проверка DPI/блокировок
@@ -84,6 +85,40 @@ sudo bash gorecshit.sh --dpi-check
 sudo gorecshit --speedtest          # быстрый
 sudo gorecshit --speedtest full     # полный
 ```
+
+## VLESS XHTTP через nginx + TLS (без CDN)
+
+Меню «13» / `--xhttp-nginx`. Прямое подключение без CDN: копия рабочей ноды «🇹🇷 Turkey».
+Схема: клиент → TLS 443 → nginx (сертификат Let's Encrypt) → `location /xh` → Xray `127.0.0.1:10000` (xhttp, `security none`, mode `packet-up`).
+
+> ⚠️ **Cloudflare — только серое облако (DNS only).** С оранжевым облаком (прокси) ping и подключение ломаются.
+> ⚠️ **Path должен совпадать** в трёх местах: `location` в nginx, профиль (inbound) и хост в панели. По умолчанию `/xh`.
+> ⚠️ Параметры «OBHOD BS1» (`/api/cart/sync`, tokenish padding, cookie session) **не используйте**: с ними ломался ping.
+
+Что делает скрипт:
+1. Спрашивает домен (IP не принимает) и проверяет, что A-запись указывает на IP этого сервера. Затем спрашивает path (`/xh`) и локальный порт Xray (`10000`). Текущий `NODE_PORT` только показывает и не меняет.
+2. Если nginx нет, ставит его из официального репозитория nginx.org (stable, проверяет отпечаток ключа `573BFD6B…7BD9BF62`; если репозиторий недоступен, берёт пакет дистрибутива). Ставит certbot. Уже стоящий nginx не заменяет.
+3. Получает сертификат Let's Encrypt (HTTP-01, webroot `/var/www/certbot`) с deploy-hook `systemctl reload nginx` (дополнительно `/etc/letsencrypt/renewal-hooks/deploy/50-gorecshit-xhttp.sh` с проверкой `nginx -t`).
+4. Пишет `/etc/nginx/conf.d/ДОМЕН.conf` как у «Turkey»: на :80 ACME и 301; на :443 `ssl` + `http2 on` (для nginx < 1.25.1 `listen 443 ssl http2`), буферы заголовков 64k, `location /xh` → `proxy_pass http://127.0.0.1:10000` без буферизации, на `/` по умолчанию `return 404`.
+5. Перед каждым reload делает бэкап конфига (`/var/lib/gorecshit/xhttp-backups/`) и запускает `nginx -t`; если проверка не прошла, возвращает прежний конфиг.
+6. UFW: открывает 80/443 только при необходимости (`ufw allow`, порядок правил scanner-block не трогает). Пароль root, порт 22 и ssh не трогает.
+7. Выводит готовый JSON для панели Remnawave и сохраняет его в `/var/lib/gorecshit/xhttp-ДОМЕН-profile.json` (inbound для профиля) и `xhttp-ДОМЕН-host.json` (хост: address/sni/host = домен, 443, TLS, ALPN `h2,http/1.1`, fingerprint `firefox`, `xhttpExtraParams`). **Хост нужно привязать к ноде** (Hosts → хост → Nodes).
+
+Сайт на `/` (маскировка): можно выбрать один из 12 офлайн-шаблонов (нейтральные, без слова «vpn»), случайный или «без сайта / 404». Файлы лежат в `/var/www/ДОМЕН`, отдаются через `root` + `try_files`. Сайт можно поставить сразу или позже: путь, сертификат и Xray при этом не меняются.
+
+```bash
+sudo gorecshit --xhttp-nginx                                     # интерактивно
+sudo gorecshit --xhttp-nginx --xhttp-domain xh.example.com --yes  # без вопросов: /xh, 10000, без сайта (404)
+sudo gorecshit --xhttp-nginx --xhttp-domain xh.example.com --xhttp-path /xh --xhttp-port 10000 --xhttp-theme coffee --yes
+sudo gorecshit --xhttp-site                 # сменить только сайт (выбор из списка)
+sudo gorecshit --xhttp-site random --yes    # случайный шаблон; none — убрать сайт (404)
+sudo gorecshit --xhttp-json                 # снова показать JSON для панели
+sudo gorecshit --xhttp-nginx --xhttp-domain xh.example.com --dry-run   # план без изменений
+```
+
+Меню 13 → `1` установить · `2` сменить сайт на «/» · `3` показать JSON для панели.
+
+Если 443 уже занят не nginx (например, REALITY-Xray), режим откажет с объяснением: XHTTP-через-nginx и REALITY на одном 443 не совмещаются. Аудит (`--audit`) считает nginx режима XHTTP на 443 нормой.
 
 ## Проверка на блокировку и палевность ноды
 
@@ -211,6 +246,21 @@ sudo gorecshit --stealth
 ```
 
 ## Changelog
+
+### v2.10.0 — VLESS XHTTP через nginx + TLS (без CDN)
+
+**Новый режим (меню 13, `--xhttp-nginx`)**: прямой VLESS XHTTP (packet-up) за nginx + Let's Encrypt, как у рабочей ноды «🇹🇷 Turkey».
+- Домен: IP не принимается, A-запись должна указывать на этот сервер. Предупреждение: Cloudflare только серое облако, оранжевое ломает ping.
+- Path (по умолчанию `/xh`) и локальный порт Xray (по умолчанию `10000`, слушает только 127.0.0.1). `NODE_PORT` не меняется.
+- nginx ставится из nginx.org (stable), если его нет; certbot ставится, если его нет. Сертификат через webroot `/var/www/certbot` + deploy-hook `systemctl reload nginx`.
+- `/etc/nginx/conf.d/ДОМЕН.conf` повторяет эталон: `http2 on`, буферы 64k, `location /xh` → `127.0.0.1:10000`, на `/` 404 или сайт.
+- Сайт на `/`: 12 офлайн-шаблонов, случайный или без сайта (404). Ставится сразу или позже через `--xhttp-site` / меню 13 → 2.
+- Бэкап конфига и `nginx -t` перед каждым reload, при ошибке откат. Порядок UFW/scanner-block не трогается, 80/443 открываются только при необходимости, root/22 не трогаются.
+- JSON для панели (inbound профиля и хост с `xhttpExtraParams`) выводится и сохраняется в `/var/lib/gorecshit/xhttp-ДОМЕН-{profile,host}.json`. Хост нужно привязать к ноде.
+- Path в nginx, профиле и хосте должен совпадать. Параметры «OBHOD BS1» не используются.
+- `--audit`: nginx режима XHTTP на 443 больше не считается ошибкой.
+
+Флаги: `--xhttp-nginx`, `--xhttp-domain`, `--xhttp-path`, `--xhttp-port`, `--xhttp-email`, `--xhttp-theme`, `--xhttp-site [T]`, `--xhttp-json`, `--xhttp-skip-dns-check`.
 
 ### v2.9.1 — тест скорости сервера
 
@@ -523,6 +573,15 @@ sudo bash install.sh --panel-ip X.X.X.X --modules ufw,blocklist,hide_ports,anti_
 | `--audit` | Доступность из РФ (check-host) + Shodan InternetDB + порты v4/v6 + активный зонд REALITY + мелкие признаки (read-only). |
 | `--speedtest [quick\|full]` | Тест скорости интернета на сервере (↓/↑/пинг). Ookla CLI, если есть; иначе предложение установить официальный бинарник (нужны согласие или `--yes`) либо curl к Cloudflare/Hetzner/OVH/Selectel. Xray не трогает. |
 | `--speedtest-server ID` | Числовой ID сервера Ookla (вместе с `--speedtest`). |
+| `--xhttp-nginx` | VLESS XHTTP через nginx + TLS без CDN (меню 13): домен → проверка A-записи → nginx (nginx.org) + certbot → Let's Encrypt → `/etc/nginx/conf.d/ДОМЕН.conf` → JSON для панели. Cloudflare только серое облако. |
+| `--xhttp-domain D` | Домен для XHTTP (IP не принимается). Обязателен с `--yes`. |
+| `--xhttp-path P` | Path XHTTP (по умолчанию `/xh`), должен совпадать в nginx, профиле и хосте. |
+| `--xhttp-port N` | Локальный порт Xray на 127.0.0.1 (по умолчанию `10000`). `NODE_PORT` не меняется. |
+| `--xhttp-email E` | E-mail для Let's Encrypt (необязательно). |
+| `--xhttp-theme T` | Сайт на `/`: `none` (404, по умолчанию с `--yes`), `random` или имя шаблона. |
+| `--xhttp-site [T]` | Позже: сменить только сайт на `/` (`none`/`random`/шаблон), без аргумента предлагает выбрать. |
+| `--xhttp-json` | Снова показать JSON для панели (файлы в `/var/lib/gorecshit/`). |
+| `--xhttp-skip-dns-check` | Не проверять A-запись. |
 | `--stealth` | Скрыть отпечатки сервера (баннеры/MOTD/ICMP FP/…); спросит перед рискованным. |
 | `--update` | Самообновление `install.sh` → `/usr/local/sbin/gorecshit` (GitHub, fallback jsDelivr). |
 | `--rollback` / `--uninstall` | Откат из бэкапа. |
@@ -544,6 +603,7 @@ sudo /root/hardening-backups/<timestamp>/rollback.sh
 - FireHOL/крупные списки фильтруются: private/bogons, prefixlen&lt;12, пересечение с never-block.
 - `--dpi-check` только диагностирует egress; ничего не меняет и не рестартит сервисы.
 - `--speedtest` только меряет канал ноды; ничего не меняет и не рестартит сервисы, но на время замера занимает полосу (есть лимит по времени).
+- `--xhttp-nginx` ставит nginx/certbot и занимает 80/443 (REALITY на 443 на этой же ноде с ним не совмещается). Cloudflare только серое облако. Path в nginx, профиле и хосте должен совпадать.
 
 ## Требования
 
@@ -553,6 +613,7 @@ sudo /root/hardening-backups/<timestamp>/rollback.sh
 - Для `--dpi-check`: `curl`, `openssl`, `timeout` (обычно уже есть)
 - Для `--audit`: `curl` (+ желательно `python3`/`openssl`); check-host.net должен быть доступен с ноды
 - Для `--speedtest`: `curl` (обязательно); `ping` желателен; официальный Speedtest CLI Ookla — опционально (ставится только с подтверждением или `--yes`)
+- Для `--xhttp-nginx`: домен с A-записью на ноду (серое облако), свободные 80/443 (или уже стоящий nginx), доступ к nginx.org и Let's Encrypt
 
 ## Лицензия
 
