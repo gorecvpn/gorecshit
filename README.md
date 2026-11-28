@@ -2,7 +2,7 @@
 
 Однокомандное hardening-окружение для **нод Remnawave** (Debian 11+ / Ubuntu 20.04+).
 
-**Версия: 2.10.0**
+**Версия: 2.10.1**
 
 📍 **[Карта: как вычисляют VPN-ноду и что закрывает gorecshit](docs/detection-vectors.md)** — активное зондирование, DPI, Shodan/Censys, порты, IPv6, PTR, abuse и т.д.
 
@@ -246,6 +246,16 @@ sudo gorecshit --stealth
 ```
 
 ## Changelog
+
+### v2.10.1 — ложное «запрещённое слово» у сайта XHTTP
+
+Генератор сайта при `--xhttp-nginx` / `--xhttp-site` вызывал проверку на слова вроде «vpn» и «gorec», но **не передавал домен**. Из-за этого подстрока `gorec` в адресе вроде `turk2.gorecmaster.top` или в почте `studio@gorecmaster.top` считалась запрещённой, сайт не публиковался, на `/` оставался 404. Шаблоны тут ни при чём.
+
+- Сканер вычитает FQDN и базовый домен (из `-d`, `SITE_GEN_DOMAIN` после генерации и `SITE_DOMAIN`). Тот же код у `--site-domain` и у новостей сайта.
+- Если слово всё-таки найдено, в ошибке теперь есть конкретное слово и файл, например: «vpn» в about/index.html.
+- Защита от «vpn» / «gorecshit» и других служебных слов в содержимом сохранена.
+
+Уже установленный XHTTP (сертификат и nginx на месте, сайт не встал): `sudo gorecshit --update && sudo gorecshit --xhttp-site random`.
 
 ### v2.10.0 — VLESS XHTTP через nginx + TLS (без CDN)
 

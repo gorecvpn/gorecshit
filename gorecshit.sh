@@ -8,7 +8,7 @@
 # Does NOT restart Docker while remnanode/xray is live. Does NOT deploy itself.
 set -Eeuo pipefail
 
-VERSION="2.10.0"
+VERSION="2.10.1"
 SCRIPT_NAME="gorecshit"
 BACKUP_ROOT="/root/hardening-backups"
 # scanner-block ipset: one definition for the refresh script, ufw drop-in and repair (v2.8.1)
@@ -4038,8 +4038,7 @@ _xh_site_deploy() {
     err "Не удалось сгенерировать сайт в ${newroot} — сайт не меняю"
     rm -rf "$newroot"; return 1
   fi
-  if site_forbidden_scan -r "$newroot" >/dev/null; then
-    err "Генератор выдал запрещённое слово — сайт не публикую"
+  if ! _site_reject_if_forbidden "$newroot" "$d"; then
     rm -rf "$newroot"; return 1
   fi
   chmod -R a+rX "$newroot"
@@ -8207,18 +8206,62 @@ SITE_ACME_ROOT="/var/www/letsencrypt"
 SITE_THEMES="it photo translate coffee architect bakery bike accounting lingua florist furniture travel"
 
 site_forbidden_scan() {
-  # site_forbidden_scan FILE... — печатает «файл:строка:совпадение»; rc 0 если что-то найдено
-  # Домен ноды (и его базовый домен в e-mail/ссылках/robots/sitemap) не считаем — его выбирает владелец.
-  local base="${SITE_DOMAIN#*.}" line f rest ln txt m out=""
-  [[ "$base" == *.* ]] || base="$SITE_DOMAIN"
+  # site_forbidden_scan [-d DOMAIN]... FILE... — печатает «файл:строка:слово»; rc 0 если что-то найдено
+  # Домен ноды (FQDN и базовый домен в e-mail/ссылках/robots/sitemap) не считаем — его выбирает владелец.
+  # Иначе подстрока вроде «gorec» в turk2.gorecmaster.top / studio@gorecmaster.top даёт ложное срабатывание.
+  # Домен берётся из -d, затем SITE_GEN_DOMAIN (ставится site_generate) и SITE_DOMAIN.
+  local domains=() args=() d base sed_script="" line f rest ln txt m out="" p
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -d|--domain)
+        [[ -n "${2:-}" ]] && domains+=("$2")
+        shift 2 ;;
+      *) args+=("$1"); shift ;;
+    esac
+  done
+  [[ ${#args[@]} -gt 0 ]] || return 1
+  [[ -n "${SITE_GEN_DOMAIN:-}" ]] && domains+=("$SITE_GEN_DOMAIN")
+  [[ -n "${SITE_DOMAIN:-}" ]] && domains+=("$SITE_DOMAIN")
+  if [[ ${#domains[@]} -gt 0 ]]; then
+    while IFS= read -r p; do
+      [[ -n "$p" ]] || continue
+      sed_script+="s/${p//./\\.}//Ig;"
+    done < <(
+      for d in "${domains[@]}"; do
+        [[ -n "$d" ]] || continue
+        printf '%s\n' "$d"
+        base="${d#*.}"
+        if [[ "$base" == *.* ]]; then printf '%s\n' "$base"; fi
+      done | awk 'NF && !seen[tolower($0)]++ { print length($0), $0 }' | sort -nr | awk '{ print $2 }'
+    )
+  fi
   while IFS= read -r line; do
     f="${line%%:*}"; rest="${line#*:}"; ln="${rest%%:*}"; txt="${rest#*:}"
-    [[ -n "$base" ]] && txt="$(sed -E "s/${base//./\\.}//Ig" <<<"$txt")"
+    [[ -n "$sed_script" ]] && txt="$(sed -E "$sed_script" <<<"$txt")"
     m="$(LC_ALL=C grep -oiE "$SITE_FORBIDDEN_RE" <<<"$txt" | sort -u | paste -sd, - || true)"
     [[ -n "$m" ]] && out+="${f}:${ln}:${m}"$'\n'
-  done < <(LC_ALL=C grep -HniE "$SITE_FORBIDDEN_RE" "$@" 2>/dev/null)
+  done < <(LC_ALL=C grep -I -HniE "$SITE_FORBIDDEN_RE" "${args[@]}" 2>/dev/null)
   [[ -n "$out" ]] || return 1
   printf '%s' "$out"
+}
+
+_site_reject_if_forbidden() {
+  # _site_reject_if_forbidden ROOT [DOMAIN] [сообщение] — rc 1 и печать «слово + файл», если сканер нашёл совпадение
+  local root="$1" domain="${2:-}" prefix="${3:-Генератор выдал запрещённое слово}" hits first rel word
+  if [[ -n "$domain" ]]; then
+    hits="$(site_forbidden_scan -d "$domain" -r "$root" || true)"
+  else
+    hits="$(site_forbidden_scan -r "$root" || true)"
+  fi
+  [[ -n "$hits" ]] || return 0
+  first="$(printf '%s\n' "$hits" | head -1)"
+  rel="${first%%:*}"
+  rel="${rel#"${root%/}"/}"
+  word="${first##*:}"
+  word="${word%%,*}"
+  err "${prefix} «${word}» в ${rel} — не публикую:"
+  printf '%s\n' "$hits" | head -10 >&2
+  return 1
 }
 
 _site_seed_from() {
@@ -9410,6 +9453,7 @@ _site_finish() {
 site_generate() {
   # site_generate OUTDIR DOMAIN THEME(random|<тема из SITE_THEMES>) [SEED] — детерминированно от домена+сида
   local out="$1" domain="$2" theme="${3:-auto}" extra="${4:-}"
+  SITE_GEN_DOMAIN="$domain"
   _site_seed_from "${domain}|${extra}"
   if [[ "$theme" == "auto" || "$theme" == "random" || -z "$theme" ]]; then
     # shellcheck disable=SC2086
@@ -10378,9 +10422,7 @@ configure_site() {
   if [[ "$SITE_REGEN" -eq 1 || ! "${SITE_EPOCH:-}" =~ ^[0-9]+$ ]]; then SITE_EPOCH="$(date +%s)"; fi
   local newroot="${SITE_ROOT}.new.$$"
   site_generate "$newroot" "$SITE_DOMAIN" "$SITE_THEME" "$SITE_SEED"
-  if site_forbidden_scan -r "$newroot" >/dev/null; then
-    err "Генератор выдал запрещённое слово — сайт не публикуем:"
-    site_forbidden_scan -r "$newroot" | head -5 >&2
+  if ! _site_reject_if_forbidden "$newroot" "$SITE_DOMAIN"; then
     rm -rf "$newroot"; return 1
   fi
   rm -rf "$SITE_ROOT"; mv "$newroot" "$SITE_ROOT"
@@ -11704,8 +11746,8 @@ site_refresh_content() {
     touch -d "@${n_epoch[0]}" "${tmp}/news/index.html" 2>/dev/null || true
   fi
   rm -f "${tmp}/body"
-  if [[ ${#n_slug[@]} -gt 0 ]] && site_forbidden_scan -r "${tmp}/news" >/dev/null 2>&1; then
-    err "В новостях нашлось запрещённое слово — не публикую"; rm -rf "$tmp"; return 1
+  if [[ ${#n_slug[@]} -gt 0 ]] && ! _site_reject_if_forbidden "${tmp}/news" "${SITE_DOMAIN}" "В новостях нашлось запрещённое слово"; then
+    rm -rf "$tmp"; return 1
   fi
   # публикация: news/ целиком + sitemap
   rm -rf "${root}/news.new"
