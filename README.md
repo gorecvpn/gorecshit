@@ -2,7 +2,7 @@
 
 Однокомандное hardening-окружение для **нод Remnawave** (Debian 11+ / Ubuntu 20.04+).
 
-**Версия: 2.9.0**
+**Версия: 2.9.1**
 
 📍 **[Карта: как вычисляют VPN-ноду и что закрывает gorecshit](docs/detection-vectors.md)** — активное зондирование, DPI, Shodan/Censys, порты, IPv6, PTR, abuse и т.д.
 
@@ -28,7 +28,7 @@
 14. **Egress guard** (v2.6.0, по умолчанию вкл., `--no-egress-guard`) — исходящий **TCP 25** (SMTP) → REJECT с хоста и из Docker (IPv4+IPv6), чтобы через ноду нельзя было слать спам и хостер не получал abuse-жалобы. Порты: `--egress-block-ports 25,465,587`. Также режутся исходящие ICMP port/proto-unreachable и time-exceeded (PMTU frag-needed/packet-too-big **не** трогаются). Рекомендация (в панели): routing `bittorrent → blackhole`.
 15. **IPv6 = IPv4** (v2.6.0) — UFW `IPV6=yes`, ping6 DROP, DOCKER-USER для NODE_PORT и по v6; публичные `ALLOW Anywhere` для NODE_PORT удаляются (кроме семейства, где есть живое соединение не с панели).
 16. **Декой :80** (опционально, `--decoy-web` / вопрос y/N) — только если уже есть nginx, 80 свободен и REALITY на 443: `301 → https` как у обычного сайта; иначе только рекомендация.
-17. **`--check` / `--rollback` / `--status` / `--version` / `--refresh-lists` / `--dpi-check` / `--audit` / `--stealth` / `--update` / `--fix-boot` / `--site-fix-443` / `--no-upgrade`**.
+17. **`--check` / `--rollback` / `--status` / `--version` / `--refresh-lists` / `--dpi-check` / `--audit` / `--speedtest` / `--stealth` / `--update` / `--fix-boot` / `--site-fix-443` / `--no-upgrade`**.
 
 ## Меню (TTY)
 
@@ -47,10 +47,11 @@
   9) 🕵️  Скрыть отпечатки сервера
   10) 🌐 Сайт-маскировка (поддомен + сертификат + сайт, 12 шаблонов)
   11) 🧭 Защита от обнаружения: SNI-соседи, новости сайта, «обычный сайт», xhttp/Hysteria2, тест 16 КБ, …
+  12) ⚡ Тест скорости интернета на сервере
 ────────────────────────────────────────
   0) 🚪 Выход
-CLI: gorecshit [--status|--update|--audit|--stealth|--site-domain D|--yes|--modules …]
-Выберите пункт [0-11]:
+CLI: gorecshit [--status|--update|--audit|--speedtest|--stealth|--site-domain D|--yes|--modules …]
+Выберите пункт [0-12]:
 ```
 
 ## Проверка DPI/блокировок
@@ -70,6 +71,19 @@ sudo bash gorecshit.sh --dpi-check
 ```
 
 На зарубежной VPS обычно всё OK — это нормально (российский DPI на пути ноды нет). Модуль полезен как диагностика egress/DNS ноды.
+
+## Тест скорости интернета на сервере
+
+Меню «12» / `--speedtest`. Смотрит канал **самой ноды** (не скорость клиента через VPN). Ничего не меняет и Xray не перезапускает.
+
+1. Пинг: ICMP (если разрешён) и TCP connect к Cloudflare, Hetzner, OVH, Selectel.
+2. Если есть официальный Ookla CLI — полный замер ↓ / ↑ / пинг / джиттер. Если нет — предложение установить бинарник (нужны согласие или `--yes`); иначе только curl.
+3. Curl download по направлениям CF / EU / RU и upload на `speed.cloudflare.com/__up`. Скорость в Мбит/с, с лимитом времени на каждый запрос.
+
+```bash
+sudo gorecshit --speedtest          # быстрый
+sudo gorecshit --speedtest full     # полный
+```
 
 ## Проверка на блокировку и палевность ноды
 
@@ -197,6 +211,24 @@ sudo gorecshit --stealth
 ```
 
 ## Changelog
+
+### v2.9.1 — тест скорости сервера
+
+**Тест скорости (`--speedtest`, меню 12)**
+- Замер входящей и исходящей скорости и задержки **на самой ноде**. Ничего не ставит само (кроме официального Ookla CLI, и то только с подтверждением или `--yes`) и не трогает Xray, firewall и конфиги. Трафик пишется в `/dev/null`, каждый запрос с лимитом времени, процесс с `nice 10`.
+- Если установлен официальный **Speedtest CLI (Ookla)** — используется он (`--accept-license --accept-gdpr`). Иначе скрипт предлагает поставить официальный бинарник (~1 МБ, tgz с `install.speedtest.net` для **x86_64 / aarch64**). Без согласия — замер через `curl`.
+- Режим `quick` (по умолчанию, меню 12 → Enter): короткие замеры. `full` (меню 12 → `f`, или `--speedtest full`) — больший объём и все направления. `--speedtest-server ID` — выбрать сервер Ookla.
+- Curl-замер сразу по нескольким направлениям, чтобы было видно EU и RU: Cloudflare, Hetzner (Нюрнберг), OVH (`proof.ovh.net`), Selectel (`speedtest.selectel.ru`). Результат — таблица в Мбит/с, пинг ICMP и TCP.
+
+```bash
+sudo gorecshit --speedtest
+sudo gorecshit --speedtest quick
+sudo gorecshit --speedtest full
+sudo gorecshit --speedtest full --speedtest-server 12345
+```
+
+**Сайт-маскировка**
+- В `--site-domain` и в меню 10: если вместо поддомена введён IPv4/IPv6, сразу отказ с подсказкой (нужна A-запись «домен → IP», в Cloudflare — серое облако) и повторный вопрос в интерактиве.
 
 ### v2.9.0 — защита от обнаружения ноды
 
@@ -489,6 +521,8 @@ sudo bash install.sh --panel-ip X.X.X.X --modules ufw,blocklist,hide_ports,anti_
 | `--status` | Показать статус. |
 | `--dpi-check` | DNS/TLS/SNI/TCP16 egress-проверка с ноды. |
 | `--audit` | Доступность из РФ (check-host) + Shodan InternetDB + порты v4/v6 + активный зонд REALITY + мелкие признаки (read-only). |
+| `--speedtest [quick\|full]` | Тест скорости интернета на сервере (↓/↑/пинг). Ookla CLI, если есть; иначе предложение установить официальный бинарник (нужны согласие или `--yes`) либо curl к Cloudflare/Hetzner/OVH/Selectel. Xray не трогает. |
+| `--speedtest-server ID` | Числовой ID сервера Ookla (вместе с `--speedtest`). |
 | `--stealth` | Скрыть отпечатки сервера (баннеры/MOTD/ICMP FP/…); спросит перед рискованным. |
 | `--update` | Самообновление `install.sh` → `/usr/local/sbin/gorecshit` (GitHub, fallback jsDelivr). |
 | `--rollback` / `--uninstall` | Откат из бэкапа. |
@@ -509,6 +543,7 @@ sudo /root/hardening-backups/<timestamp>/rollback.sh
 - Never-block всегда включает панель (когда передана), релеи и текущий `$SSH_CLIENT` — SSH не отрежется.
 - FireHOL/крупные списки фильтруются: private/bogons, prefixlen&lt;12, пересечение с never-block.
 - `--dpi-check` только диагностирует egress; ничего не меняет и не рестартит сервисы.
+- `--speedtest` только меряет канал ноды; ничего не меняет и не рестартит сервисы, но на время замера занимает полосу (есть лимит по времени).
 
 ## Требования
 
@@ -517,6 +552,7 @@ sudo /root/hardening-backups/<timestamp>/rollback.sh
 - Сеть для `apt` и (опционально) загрузки блоклистов; при недоступности GitHub работают jsDelivr-зеркала и `--blocklist-from`
 - Для `--dpi-check`: `curl`, `openssl`, `timeout` (обычно уже есть)
 - Для `--audit`: `curl` (+ желательно `python3`/`openssl`); check-host.net должен быть доступен с ноды
+- Для `--speedtest`: `curl` (обязательно); `ping` желателен; официальный Speedtest CLI Ookla — опционально (ставится только с подтверждением или `--yes`)
 
 ## Лицензия
 

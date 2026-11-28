@@ -8,7 +8,7 @@
 # Does NOT restart Docker while remnanode/xray is live. Does NOT deploy itself.
 set -Eeuo pipefail
 
-VERSION="2.9.0"
+VERSION="2.9.1"
 SCRIPT_NAME="gorecshit"
 BACKUP_ROOT="/root/hardening-backups"
 # scanner-block ipset: one definition for the refresh script, ufw drop-in and repair (v2.8.1)
@@ -122,6 +122,10 @@ DO_FINGERPRINT_ONLY=0
 DO_UPDATE_ONLY=0
 DO_FIX_BOOT_ONLY=0
 DO_SITE_FIX443_ONLY=0     # --site-fix-443: перевести сайт public → selfsteal (освободить 443 для Xray)
+DO_SPEEDTEST=0            # --speedtest [quick|full]: замер скорости интернета на сервере
+SPEEDTEST_MODE="quick"    # quick | full
+SPEEDTEST_SERVER=""       # --speedtest-server ID (Ookla)
+SPEEDTEST_TMP=""          # temp dir for the current speedtest run
 # v2.9.0 защита от обнаружения (всё opt-in, кроме аудита)
 DO_FIND_SNI=0             # --find-sni [IP]: соседи по /24 с TLS1.3+h2 (только чтение)
 FIND_SNI_IP=""
@@ -288,6 +292,7 @@ Usage:
   install.sh --version               # print version
   install.sh --dpi-check             # node egress DNS/TLS checks + RU reachability/16 KB freeze test
   install.sh --audit                 # RU reachability + detectability self-audit (read-only)
+  install.sh --speedtest [quick|full]  # server internet speed (download/upload/ping)
   install.sh --stealth               # hide server fingerprints (banners/MOTD/ICMP FP/…)
   install.sh --site-domain D [--site-email E]   # node subdomain + Let's Encrypt + decoy website
 
@@ -391,6 +396,12 @@ Anti-detection (v2.9.0; all opt-in, audit is read-only):
   --dpi-check                Egress DNS/TLS from this node + RU reachability / 16 KB freeze test (check-host)
   --audit                    RU block check + Shodan InternetDB + port/IPv6 exposure + active
                              REALITY probe + giveaways (PTR/banners/MTU/egress) — read-only
+  --speedtest [quick|full]   Server internet speed test (default: quick). Prefers official
+                             Ookla CLI if present; otherwise offers to install the official
+                             tgz (x86_64/aarch64, --accept-license --accept-gdpr) when you
+                             confirm or pass --yes; else curl to Cloudflare, Hetzner, OVH
+                             and Selectel (RU). Does not change the system or touch Xray.
+  --speedtest-server ID      Optional Ookla server id (together with --speedtest)
   --stealth                  Hide server fingerprints (SSH banner/MOTD/TTL/ICMP FP; ask before risky)
   --rollback / --uninstall   Restore latest backup under /root/hardening-backups/
   -h, --help                 Show this help
@@ -411,6 +422,66 @@ is_ipv4() {
   set -- $ip
   [[ $1 -le 255 && $2 -le 255 && $3 -le 255 && $4 -le 255 ]]
 }
+
+is_ipv6() {
+  # Bracketed literal, optional zone/CIDR; hex/colons or IPv4-mapped tail.
+  local ip="${1-}"
+  [[ -n "$ip" ]] || return 1
+  if [[ "$ip" == \[* ]]; then
+    [[ "$ip" == *']'* ]] || return 1
+    ip="${ip#\[}"
+    ip="${ip%%]*}"
+  fi
+  ip="${ip%%/*}"
+  ip="${ip%%\%*}"
+  [[ "$ip" == *:* ]] || return 1
+  [[ "$ip" != *::*::* ]] || return 1
+  if [[ "$ip" =~ ^[0-9a-fA-F:]+$ ]]; then
+    return 0
+  fi
+  if [[ "$ip" =~ ^[0-9a-fA-F:]*:[fF]{4}:([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
+    return 0
+  fi
+  if [[ "$ip" =~ ^::[fF]{4}:([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
+    return 0
+  fi
+  return 1
+}
+
+_site_normalize_domain_input() {
+  # trim, lowercase, strip scheme/path/trailing dot
+  local d="${1-}"
+  d="$(tr -d ' \r' <<<"$d")"
+  d="${d,,}"
+  d="${d#http://}"
+  d="${d#https://}"
+  d="${d%%/*}"
+  d="${d%.}"
+  printf '%s' "$d"
+}
+
+_site_input_is_ip() {
+  # true if the user pasted an IPv4/IPv6 (optionally in brackets, with :port)
+  local d="$1"
+  d="$(_site_normalize_domain_input "$d")"
+  [[ -n "$d" ]] || return 1
+  if [[ "$d" =~ ^\[([0-9a-f:.]{2,})\](:[0-9]+)?$ ]]; then
+    is_ipv6 "${BASH_REMATCH[1]}" && return 0
+    return 1
+  fi
+  if [[ "$d" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}(:[0-9]+)?$ ]]; then
+    is_ipv4 "${d%%:*}" && return 0
+    return 1
+  fi
+  is_ipv4 "$d" && return 0
+  is_ipv6 "$d" && return 0
+  return 1
+}
+
+_site_ip_hint() {
+  err "Нужен поддомен, а не IP-адрес. Создайте A-запись «домен → IP этой ноды» (в Cloudflare — серое облако, DNS only), подождите 1–5 минут и введите имя вроде cdn.example.com."
+}
+
 
 is_port() {
   local p="$1"
@@ -757,6 +828,20 @@ parse_args() {
       --fix-boot|--repair-firewall) DO_FIX_BOOT_ONLY=1; shift ;;
       --site-fix-443) DO_SITE_FIX443_ONLY=1; shift ;;
       --version|-V) printf '%s\n' "$VERSION"; exit 0 ;;
+      --speedtest)
+        DO_SPEEDTEST=1
+        if [[ -n "${2:-}" && "${2:-}" != --* ]]; then
+          case "${2,,}" in
+            quick|full) SPEEDTEST_MODE="${2,,}"; shift 2 ;;
+            *) err "Неизвестный режим --speedtest: $2 (нужно quick или full)"; exit 2 ;;
+          esac
+        else
+          shift
+        fi ;;
+      --speedtest-server)
+        SPEEDTEST_SERVER="${2:-}"
+        [[ "$SPEEDTEST_SERVER" =~ ^[0-9]+$ ]] || { err "--speedtest-server принимает числовой ID сервера Ookla"; exit 2; }
+        shift 2 ;;
       --dpi-check) DO_DPI_CHECK=1; shift ;;
       --audit) DO_AUDIT=1; shift ;;
       --stealth) DO_FINGERPRINT_ONLY=1; shift ;;
@@ -797,6 +882,12 @@ parse_args() {
   fi
   # --site-domain: alone → site-only run; with --panel-ip → part of the full install
   if [[ -n "$SITE_DOMAIN" ]]; then
+    SITE_DOMAIN="$(_site_normalize_domain_input "$SITE_DOMAIN")"
+    if _site_input_is_ip "$SITE_DOMAIN"; then
+      _site_ip_hint
+      err "Флаг --site-domain принимает имя поддомена, не IP."
+      exit 2
+    fi
     if [[ -n "$PANEL_IP" ]]; then DO_SITE=1; else DO_SITE_ONLY=1; fi
   fi
 }
@@ -804,7 +895,7 @@ parse_args() {
 
 prompt_panel_ip() {
   if [[ -n "$PANEL_IP" ]]; then return 0; fi
-  if [[ "$DO_ROLLBACK" -eq 1 || "$DO_STATUS_ONLY" -eq 1 || "$DO_REFRESH_LISTS_ONLY" -eq 1 || "$DO_DPI_CHECK" -eq 1 || "$DO_AUDIT" -eq 1 || "$DO_FINGERPRINT_ONLY" -eq 1 || "$DO_UPDATE_ONLY" -eq 1 || "$DO_FIX_BOOT_ONLY" -eq 1 || "$DO_SITE_FIX443_ONLY" -eq 1 ]]; then return 0; fi
+  if [[ "$DO_ROLLBACK" -eq 1 || "$DO_STATUS_ONLY" -eq 1 || "$DO_REFRESH_LISTS_ONLY" -eq 1 || "$DO_DPI_CHECK" -eq 1 || "$DO_AUDIT" -eq 1 || "$DO_SPEEDTEST" -eq 1 || "$DO_FINGERPRINT_ONLY" -eq 1 || "$DO_UPDATE_ONLY" -eq 1 || "$DO_FIX_BOOT_ONLY" -eq 1 || "$DO_SITE_FIX443_ONLY" -eq 1 ]]; then return 0; fi
   if [[ "$ASSUME_YES" -eq 1 ]]; then
     err "--panel-ip is required (or set GORECSHIT_PANEL_IP). Refusing non-interactive without it."
     exit 2
@@ -3078,6 +3169,511 @@ self_update_from_github() {
   ok "Запуск: gorecshit   |   gorecshit --status   |   gorecshit --update   |   gorecshit --version"
 }
 
+# ---------------------------------------------------------------------------
+# Server internet speed test (v2.9.1): Ookla CLI if present, else curl
+# towards Cloudflare / Hetzner / OVH (EU) / Selectel (RU).
+# Read-only: no firewall/sysctl/service changes, nothing written except /dev/null
+# and a temp dir that is removed before return. Does not touch Xray.
+# ---------------------------------------------------------------------------
+OOKLA_SPEEDTEST_VERSION="1.2.0"
+OOKLA_SPEEDTEST_BASE="https://install.speedtest.net/app/cli"
+
+_speedtest_ookla_arch() {
+  case "$(uname -m)" in
+    x86_64|amd64) printf 'x86_64' ;;
+    aarch64|arm64) printf 'aarch64' ;;
+    *) return 1 ;;
+  esac
+}
+
+_speedtest_ookla_url() {
+  local a
+  a="$(_speedtest_ookla_arch)" || return 1
+  printf '%s/ookla-speedtest-%s-linux-%s.tgz' "$OOKLA_SPEEDTEST_BASE" "$OOKLA_SPEEDTEST_VERSION" "$a"
+}
+
+_speedtest_find_ookla() {
+  local c
+  local -a cands=()
+  if command -v speedtest >/dev/null 2>&1; then
+    cands+=("$(command -v speedtest)")
+  fi
+  if command -v speedtest-cli >/dev/null 2>&1; then
+    cands+=("$(command -v speedtest-cli)")
+  fi
+  [[ -x /usr/local/bin/speedtest ]] && cands+=("/usr/local/bin/speedtest")
+  [[ -x /usr/local/sbin/speedtest ]] && cands+=("/usr/local/sbin/speedtest")
+  [[ ${#cands[@]} -gt 0 ]] || return 1
+  for c in "${cands[@]}"; do
+    [[ -n "$c" && -x "$c" ]] || continue
+    if "$c" --version 2>&1 | grep -qi 'Ookla'; then
+      printf '%s' "$c"
+      return 0
+    fi
+  done
+  return 1
+}
+
+_speedtest_mbps() {
+  # bytes/s → Мбит/с (SI, 1 000 000 bit/s)
+  awk -v s="${1:-0}" 'BEGIN { if (s+0 < 1) printf "0.0"; else printf "%.1f", s*8/1000000 }'
+}
+
+_speedtest_fmt_bytes() {
+  awk -v b="${1:-0}" 'BEGIN {
+    if (b+0 >= 1073741824) printf "%.1f ГБ", b/1073741824;
+    else if (b+0 >= 1048576) printf "%.1f МБ", b/1048576;
+    else if (b+0 >= 1024) printf "%.1f КБ", b/1024;
+    else printf "%s Б", b+0;
+  }'
+}
+
+_speedtest_fmt_sec() {
+  awk -v t="${1:-0}" 'BEGIN { printf "%.1f с", t+0 }'
+}
+
+_speedtest_fmt_ms() {
+  awk -v t="${1:-0}" 'BEGIN { printf "%.1f мс", t+0 }'
+}
+
+_speedtest_host_of() {
+  local u="${1-}"
+  u="${u#http://}"
+  u="${u#https://}"
+  u="${u%%/*}"
+  if [[ "$u" == \[* ]]; then
+    u="${u#\[}"
+    u="${u%%\]*}"
+  else
+    u="${u%%:*}"
+  fi
+  printf '%s' "$u"
+}
+
+_speedtest_icmp_ms() {
+  local host="$1" out avg
+  command -v ping >/dev/null 2>&1 || return 1
+  out="$(ping -n -c 3 -W 2 "$host" </dev/null 2>/dev/null || true)"
+  avg="$(printf '%s\n' "$out" | awk -F'=' '/min\/avg\/max/ { split($2, a, "/"); gsub(/[ ms]/, "", a[2]); print a[2]; exit }')"
+  [[ -n "$avg" ]] || return 1
+  printf '%s' "$avg"
+}
+
+_speedtest_tcp_ms() {
+  local url="$1" t
+  t="$(curl -sS -o /dev/null --connect-timeout 5 --max-time 8 \
+    -A "gorecshit-speedtest/${VERSION}" \
+    -w '%{time_connect}' "$url" </dev/null 2>/dev/null || true)"
+  [[ -n "$t" ]] || return 1
+  awk -v t="$t" 'BEGIN { if (t+0 <= 0) exit 1; printf "%.1f", t*1000 }'
+}
+
+_speedtest_parse_curl_out() {
+  # parse curl -w '%{http_code} %{size} %{speed} %{time_total} %{remote_ip}'
+  local out="$1"
+  ST_HTTP="000"; ST_BYTES=0; ST_BPS=0; ST_SEC=0
+  # shellcheck disable=SC2086
+  set -- $out
+  ST_HTTP="${1:-000}"
+  ST_BYTES="${2:-0}"
+  ST_BPS="${3:-0}"
+  ST_SEC="${4:-0}"
+  [[ "$ST_BYTES" =~ ^[0-9]+([.][0-9]+)?$ ]] || ST_BYTES=0
+  [[ "$ST_HTTP" =~ ^[0-9]+$ ]] || ST_HTTP="000"
+}
+
+_speedtest_curl_ok() {
+  # enough bytes and (HTTP 200/206/201 or curl timeout 28)
+  local ec="$1" minb="${2:-16384}"
+  local bytes="${ST_BYTES%%.*}"
+  [[ "$bytes" =~ ^[0-9]+$ ]] || bytes=0
+  if [[ "$bytes" -lt "$minb" ]]; then
+    return 1
+  fi
+  if [[ "$ST_HTTP" == "200" || "$ST_HTTP" == "206" || "$ST_HTTP" == "201" ]]; then
+    return 0
+  fi
+  if [[ "$ec" -eq 28 ]]; then
+    return 0
+  fi
+  return 1
+}
+
+_speedtest_curl_down() {
+  # _speedtest_curl_down URL MAX_SEC [RANGE_BYTES]
+  # sets ST_HTTP ST_BYTES ST_BPS ST_SEC; rc 0 if enough data arrived
+  local url="$1" maxt="$2" range="${3:-}" out ec=0
+  ST_HTTP="000"; ST_BYTES=0; ST_BPS=0; ST_SEC=0
+  local -a cmd=(curl -sS -L --connect-timeout 6 --max-time "$maxt"
+    -A "gorecshit-speedtest/${VERSION}"
+    -o /dev/null
+    -w '%{http_code} %{size_download} %{speed_download} %{time_total} %{remote_ip}')
+  if command -v nice >/dev/null 2>&1; then
+    cmd=(nice -n 10 "${cmd[@]}")
+  fi
+  if [[ -n "$range" ]]; then
+    cmd+=(-r "0-$((range - 1))")
+  fi
+  out="$("${cmd[@]}" "$url" </dev/null)" || ec=$?
+  _speedtest_parse_curl_out "$out"
+  _speedtest_curl_ok "$ec" 16384
+}
+
+_speedtest_curl_up() {
+  # _speedtest_curl_up URL BYTES MAX_SEC
+  local url="$1" nbytes="$2" maxt="$3" out ec=0
+  ST_HTTP="000"; ST_BYTES=0; ST_BPS=0; ST_SEC=0
+  local -a cmd=(curl -sS --connect-timeout 6 --max-time "$maxt"
+    -A "gorecshit-speedtest/${VERSION}"
+    -X POST --data-binary @-
+    -o /dev/null
+    -w '%{http_code} %{size_upload} %{speed_upload} %{time_total} %{remote_ip}')
+  if command -v nice >/dev/null 2>&1; then
+    cmd=(nice -n 10 "${cmd[@]}")
+  fi
+  out="$(head -c "$nbytes" /dev/zero | "${cmd[@]}" "$url")" || ec=$?
+  _speedtest_parse_curl_out "$out"
+  _speedtest_curl_ok "$ec" 1024
+}
+
+_speedtest_quick_bytes() {
+  local n="${GORECSHIT_SPEEDTEST_QUICK_BYTES:-8000000}"
+  if [[ "$n" =~ ^[0-9]+$ && "$n" -ge 65536 && "$n" -le 104857600 ]]; then
+    printf '%s' "$n"
+  else
+    printf '8000000'
+  fi
+}
+
+_speedtest_list_endpoints() {
+  # lines: label|region|url|mode   mode=cf  or  file  or  file:<range_bytes>
+  local mode="$1" q f=104857600
+  q="$(_speedtest_quick_bytes)"
+  if [[ "$mode" == "full" ]]; then
+    printf '%s\n' \
+      "Cloudflare (anycast)|CF|https://speed.cloudflare.com/__down?bytes=${f}|cf" \
+      "Hetzner (EU)|EU|https://nbg1-speed.hetzner.com/100MB.bin|file" \
+      "OVH (EU)|EU|https://proof.ovh.net/files/100Mb.dat|file" \
+      "Selectel (RU)|RU|https://speedtest.selectel.ru/100MB|file"
+  else
+    printf '%s\n' \
+      "Cloudflare (anycast)|CF|https://speed.cloudflare.com/__down?bytes=${q}|cf" \
+      "Hetzner (EU)|EU|https://nbg1-speed.hetzner.com/100MB.bin|file:${q}" \
+      "OVH (EU)|EU|https://proof.ovh.net/files/10Mb.dat|file:${q}" \
+      "Selectel (RU)|RU|https://speedtest.selectel.ru/10MB|file:${q}"
+  fi
+}
+
+_speedtest_parse_ookla() {
+  # stdin: JSON from official CLI; prints 10 lines: dl_mbps ul_mbps ping jitter id name location country isp extip
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c '
+import json, sys
+raw = sys.stdin.read().strip()
+obj = None
+try:
+    obj = json.loads(raw)
+except Exception:
+    for line in raw.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            o = json.loads(line)
+        except Exception:
+            continue
+        if isinstance(o, dict) and (o.get("type") == "result" or "download" in o):
+            obj = o
+if not isinstance(obj, dict):
+    sys.exit(1)
+
+def mbps(bw):
+    try:
+        return "%.1f" % (float(bw) * 8 / 1000000.0)
+    except Exception:
+        return ""
+
+ping = obj.get("ping") or {}
+dl = obj.get("download") or {}
+ul = obj.get("upload") or {}
+srv = obj.get("server") or {}
+iface = obj.get("interface") or {}
+for v in (
+    mbps(dl.get("bandwidth", "")),
+    mbps(ul.get("bandwidth", "")),
+    ping.get("latency", ""),
+    ping.get("jitter", ""),
+    srv.get("id", ""),
+    srv.get("name", ""),
+    srv.get("location", ""),
+    srv.get("country", ""),
+    obj.get("isp", ""),
+    iface.get("externalIp", ""),
+):
+    print("" if v is None else v)
+'
+    return $?
+  fi
+  return 1
+}
+
+_speedtest_offer_ookla() {
+  # rc 0 = user consents to install (or --yes)
+  local ans=""
+  if [[ "${CLI_ASSUME_YES:-0}" -eq 1 ]]; then
+    return 0
+  fi
+  if _tty_usable; then
+    echo "Официальный Speedtest CLI (Ookla) не найден. Можно поставить бинарник в /usr/local/bin/speedtest"
+    echo "(~1 МБ, tgz с install.speedtest.net, архитектуры x86_64/aarch64; нужны флаги лицензии --accept-license --accept-gdpr)."
+    prompt_user "Установить официальный Speedtest CLI? [y/N] " ans
+    [[ "$ans" =~ ^[YyДд]$ ]]
+    return $?
+  fi
+  return 1
+}
+
+_speedtest_install_ookla() {
+  local url tgz dest="/usr/local/bin/speedtest" ex
+  url="$(_speedtest_ookla_url)" || {
+    err "Для архитектуры $(uname -m) нет официального tgz Ookla (нужны x86_64 или aarch64)."
+    return 1
+  }
+  if [[ "$(id -u)" -ne 0 ]]; then
+    err "Установка Speedtest CLI требует root"
+    return 1
+  fi
+  if [[ "${DRY_RUN:-0}" -eq 1 ]]; then
+    printf '%b[DRY]%b curl %s → %s\n' "${C_YEL}" "${C_RESET}" "$url" "$dest"
+    return 0
+  fi
+  tgz="${SPEEDTEST_TMP}/ookla.tgz"
+  ex="${SPEEDTEST_TMP}/extract"
+  mkdir -p "$ex"
+  log "Скачиваю официальный Speedtest CLI ${OOKLA_SPEEDTEST_VERSION}"
+  log "URL: $url"
+  if ! curl -fsSL --connect-timeout 10 --max-time 60 -A "gorecshit-speedtest/${VERSION}" -o "$tgz" "$url"; then
+    err "Не удалось скачать $url"
+    return 1
+  fi
+  if ! tar -tzf "$tgz" 2>/dev/null | grep -qx 'speedtest'; then
+    err "В архиве нет бинарника speedtest — установка отменена"
+    return 1
+  fi
+  if ! tar -xzf "$tgz" -C "$ex" speedtest; then
+    err "Не удалось распаковать архив Ookla"
+    return 1
+  fi
+  if [[ ! -f "$ex/speedtest" ]]; then
+    err "После распаковки нет файла speedtest"
+    return 1
+  fi
+  install -m 0755 "$ex/speedtest" "$dest"
+  hash -r 2>/dev/null || true
+  if ! "$dest" --version 2>&1 | grep -qi 'Ookla'; then
+    err "Установленный файл не похож на официальный Speedtest CLI Ookla"
+    return 1
+  fi
+  ok "Установлен $dest ($("$dest" --version 2>&1 | head -1))"
+}
+
+_speedtest_run_ookla() {
+  local bin="$1" json="" ec=0 parsed=""
+  local -a cmd=("$bin" --accept-license --accept-gdpr --format=json --progress=no)
+  if [[ -n "${SPEEDTEST_SERVER:-}" ]]; then
+    cmd+=(-s "$SPEEDTEST_SERVER")
+  fi
+  if command -v nice >/dev/null 2>&1; then
+    cmd=(nice -n 10 "${cmd[@]}")
+  fi
+  if [[ "${DRY_RUN:-0}" -eq 1 ]]; then
+    printf '%b[DRY]%b %s\n' "${C_YEL}" "${C_RESET}" "${cmd[*]}"
+    return 0
+  fi
+  log "Запускаю Ookla Speedtest CLI…"
+  if command -v timeout >/dev/null 2>&1; then
+    json="$(timeout 90 "${cmd[@]}" 2>/dev/null)" || ec=$?
+  else
+    json="$("${cmd[@]}" 2>/dev/null)" || ec=$?
+  fi
+  if [[ -z "$json" ]]; then
+    warn "Ookla CLI не вернул результат (код ${ec})"
+    return 1
+  fi
+  parsed="$(_speedtest_parse_ookla <<<"$json" 2>/dev/null || true)"
+  if [[ -z "$parsed" ]]; then
+    warn "Не удалось разобрать JSON Ookla"
+    return 1
+  fi
+  local dl ul ping jit sid sname sloc scountry isp extip
+  dl="$(printf '%s\n' "$parsed" | sed -n '1p')"
+  ul="$(printf '%s\n' "$parsed" | sed -n '2p')"
+  ping="$(printf '%s\n' "$parsed" | sed -n '3p')"
+  jit="$(printf '%s\n' "$parsed" | sed -n '4p')"
+  sid="$(printf '%s\n' "$parsed" | sed -n '5p')"
+  sname="$(printf '%s\n' "$parsed" | sed -n '6p')"
+  sloc="$(printf '%s\n' "$parsed" | sed -n '7p')"
+  scountry="$(printf '%s\n' "$parsed" | sed -n '8p')"
+  isp="$(printf '%s\n' "$parsed" | sed -n '9p')"
+  extip="$(printf '%s\n' "$parsed" | sed -n '10p')"
+  echo
+  echo "=== Ookla Speedtest ==="
+  printf '  Сервер: %s%s%s%s\n' "${sname:-?}" "${sloc:+, $sloc}" "${scountry:+ ($scountry)}" "${sid:+, id $sid}"
+  if [[ -n "$isp" ]]; then
+    printf '  Провайдер: %s%s\n' "$isp" "${extip:+, IP $extip}"
+  fi
+  printf '  Пинг: %s    ↓  %s Мбит/с    ↑  %s Мбит/с' "${ping:+${ping} мс}" "${dl:-—}" "${ul:-—}"
+  if [[ -n "$jit" ]]; then
+    printf '    джиттер: %s мс' "$jit"
+  fi
+  printf '\n'
+  if [[ -n "$dl" ]]; then
+    ok "Ookla: ↓ ${dl} Мбит/с  ↑ ${ul:-—} Мбит/с  пинг ${ping:-—} мс"
+  fi
+  return 0
+}
+
+run_speedtest() {
+  local mode="${SPEEDTEST_MODE:-quick}" tmp="" ec=0 ookla="" maxt=15 up_bytes=8000000
+  case "$mode" in
+    quick|full) ;;
+    *) err "Неизвестный режим теста скорости: ${mode} (нужно quick или full)"; return 2 ;;
+  esac
+  step "Тест скорости интернета на сервере"
+  echo "Замер с этой машины наружу. Конфиг, firewall и сервисы (Xray, remnanode) не трогаются:"
+  echo "трафик пишется в /dev/null, каждый запрос ограничен по времени, процесс с nice 10."
+  if [[ "$mode" == "full" ]]; then
+    maxt=25
+    up_bytes=25000000
+    echo "Режим: полный (full) — больше объём, лимит ${maxt} с на направление."
+  else
+    maxt=15
+    up_bytes="$(_speedtest_quick_bytes)"
+    echo "Режим: быстрый (quick) — короткие замеры, лимит ${maxt} с на направление."
+    echo "Полный тест: gorecshit --speedtest full"
+  fi
+  if ! command -v curl >/dev/null 2>&1; then
+    err "Нужен curl"
+    return 1
+  fi
+
+  if [[ "${DRY_RUN:-0}" -eq 1 ]]; then
+    echo "[DRY] план:"
+    echo "  1) пинг ICMP + TCP к Cloudflare, Hetzner, OVH, Selectel"
+    ookla="$(_speedtest_find_ookla || true)"
+    if [[ -n "$ookla" ]]; then
+      echo "  2) Ookla CLI: $ookla --accept-license --accept-gdpr${SPEEDTEST_SERVER:+ -s $SPEEDTEST_SERVER}"
+    else
+      echo "  2) Ookla CLI не найден — предложить установку или curl"
+    fi
+    echo "  3) загрузка (download) curl по направлениям CF / Hetzner EU / OVH EU / Selectel RU"
+    echo "  4) отдача (upload) на speed.cloudflare.com/__up"
+    return 0
+  fi
+
+  tmp="$(mktemp -d /tmp/gorecshit-speedtest.XXXXXX 2>/dev/null || mktemp -d)"
+  SPEEDTEST_TMP="$tmp"
+  # shellcheck disable=SC2064
+  trap 'rm -rf -- "${SPEEDTEST_TMP:-}"; SPEEDTEST_TMP=""; trap - RETURN' RETURN
+
+  # --- latency ---
+  echo
+  echo "=== Пинг / задержка ==="
+  printf '  %-28s %-16s %s\n' "Направление" "ICMP ср." "TCP connect"
+  menu_sep
+  local label region url how host icmp tcp
+  while IFS='|' read -r label region url how; do
+    [[ -n "$label" ]] || continue
+    host="$(_speedtest_host_of "$url")"
+    icmp="$(_speedtest_icmp_ms "$host" || true)"
+    tcp="$(_speedtest_tcp_ms "https://${host}/" || true)"
+    printf '  %-28s %-16s %s\n' "$label" \
+      "$(if [[ -n "$icmp" ]]; then _speedtest_fmt_ms "$icmp"; else printf '—'; fi)" \
+      "$(if [[ -n "$tcp" ]]; then _speedtest_fmt_ms "$tcp"; else printf '—'; fi)"
+  done < <(_speedtest_list_endpoints "$mode")
+
+  # --- Ookla optional ---
+  ookla="$(_speedtest_find_ookla || true)"
+  if [[ -z "$ookla" ]]; then
+    if _speedtest_ookla_arch >/dev/null 2>&1; then
+      if _speedtest_offer_ookla; then
+        if _speedtest_install_ookla; then
+          ookla="$(_speedtest_find_ookla || true)"
+        else
+          warn "Продолжаю без Ookla — замер через curl"
+        fi
+      else
+        log "Без установки: замер через curl (Cloudflare, Hetzner, OVH, Selectel)."
+      fi
+    else
+      log "Официальный Ookla CLI для $(uname -m) недоступен — замер через curl."
+    fi
+  fi
+  if [[ -n "$ookla" ]]; then
+    _speedtest_run_ookla "$ookla" || warn "Ookla не удался, ниже результаты curl"
+  fi
+
+  # --- curl download ---
+  echo
+  echo "=== Загрузка (download), curl ==="
+  printf '  %-28s %-10s %-10s %-14s %s\n' "Направление" "Регион" "Объём" "Время" "Скорость"
+  menu_sep
+  local ok_n=0 best_dl="" best_dl_v=0 mbps range_b
+  while IFS='|' read -r label region url how; do
+    [[ -n "$label" ]] || continue
+    range_b=""
+    if [[ "$how" == file:* ]]; then
+      range_b="${how#file:}"
+    fi
+    if _speedtest_curl_down "$url" "$maxt" "$range_b"; then
+      mbps="$(_speedtest_mbps "$ST_BPS")"
+      printf '  %-28s %-10s %-10s %-14s %s Мбит/с\n' \
+        "$label" "$region" "$(_speedtest_fmt_bytes "$ST_BYTES")" "$(_speedtest_fmt_sec "$ST_SEC")" "$mbps"
+      ok_n=$((ok_n + 1))
+      if awk -v a="$mbps" -v b="$best_dl_v" 'BEGIN { exit !(a+0 > b+0) }'; then
+        best_dl="$label"
+        best_dl_v="$mbps"
+      fi
+    else
+      printf '  %-28s %-10s %-10s %-14s %s\n' "$label" "$region" "—" "—" "нет ответа (HTTP ${ST_HTTP})"
+    fi
+  done < <(_speedtest_list_endpoints "$mode")
+
+  # --- curl upload (Cloudflare) ---
+  echo
+  echo "=== Отдача (upload), curl ==="
+  printf '  %-28s %-10s %-10s %-14s %s\n' "Направление" "Регион" "Объём" "Время" "Скорость"
+  menu_sep
+  local best_ul="" best_ul_v=""
+  if _speedtest_curl_up "https://speed.cloudflare.com/__up" "$up_bytes" "$maxt"; then
+    mbps="$(_speedtest_mbps "$ST_BPS")"
+    printf '  %-28s %-10s %-10s %-14s %s Мбит/с\n' \
+      "Cloudflare (anycast)" "CF" "$(_speedtest_fmt_bytes "$ST_BYTES")" "$(_speedtest_fmt_sec "$ST_SEC")" "$mbps"
+    best_ul="Cloudflare"
+    best_ul_v="$mbps"
+  else
+    printf '  %-28s %-10s %-10s %-14s %s\n' "Cloudflare (anycast)" "CF" "—" "—" "нет ответа (HTTP ${ST_HTTP})"
+  fi
+
+  echo
+  if [[ "$ok_n" -gt 0 ]]; then
+    printf 'Итого: лучшая загрузка — %s, %s Мбит/с' "$best_dl" "$best_dl_v"
+    if [[ -n "$best_ul_v" ]]; then
+      printf '; отдача — %s, %s Мбит/с' "$best_ul" "$best_ul_v"
+    fi
+    printf '.\n'
+    ok "Тест скорости завершён (${ok_n} направлений download ответили)"
+    ec=0
+  else
+    warn "Ни одно направление download не ответило — проверьте исходящую сеть / DNS."
+    ec=1
+  fi
+
+  rm -rf "$tmp"
+  SPEEDTEST_TMP=""
+  return "$ec"
+}
+
 interactive_menu() {
   local choice=""
   while true; do
@@ -3096,13 +3692,14 @@ interactive_menu() {
     printf '  %b9)%b 🕵️  Скрыть отпечатки сервера\n' "${C_BOLD}" "${C_RESET}"
     printf '  %b10)%b 🌐 Сайт-маскировка (поддомен + сертификат + сайт для REALITY на 127.0.0.1:9443, 12 шаблонов)\n' "${C_BOLD}" "${C_RESET}"
     printf '  %b11)%b 🧭 Защита от обнаружения: SNI-соседи, новости сайта, «обычный сайт», xhttp/Hysteria2, тест 16 КБ, самопроверка, подписка, нагрузка, ловушка, канарейка, запасная нода\n' "${C_BOLD}" "${C_RESET}"
+    printf '  %b12)%b ⚡ Тест скорости интернета на сервере\n' "${C_BOLD}" "${C_RESET}"
     menu_sep
     printf '  %b0)%b 🚪 Выход\n' "${C_BOLD}" "${C_RESET}"
-    printf '%bCLI: gorecshit [--status|--update|--audit|--stealth|--site-domain D|--yes|--modules …]%b\n' "${C_GREY}" "${C_RESET}"
+    printf '%bCLI: gorecshit [--status|--update|--audit|--speedtest|--stealth|--site-domain D|--yes|--modules …]%b\n' "${C_GREY}" "${C_RESET}"
     if [[ -w /dev/tty ]]; then
-      printf '%bВыберите пункт [0-11]:%b ' "${C_BOLD}" "${C_RESET}" > /dev/tty
+      printf '%bВыберите пункт [0-12]:%b ' "${C_BOLD}" "${C_RESET}" > /dev/tty
     else
-      printf '%bВыберите пункт [0-11]:%b ' "${C_BOLD}" "${C_RESET}"
+      printf '%bВыберите пункт [0-12]:%b ' "${C_BOLD}" "${C_RESET}"
     fi
     read_user_input choice
     case "$choice" in
@@ -3158,6 +3755,14 @@ interactive_menu() {
         ;;
       11)
         anti_detect_menu
+        ;;
+      12)
+        if _tty_usable; then
+          local stans=""
+          prompt_user 'Режим теста скорости: [Enter] быстрый / [f] полный: ' stans
+          if [[ "$stans" =~ ^[FfПп] ]]; then SPEEDTEST_MODE="full"; else SPEEDTEST_MODE="quick"; fi
+        fi
+        run_speedtest
         ;;
       0|q|Q)
         exit 0
@@ -8220,6 +8825,7 @@ _site_resolve() {
 
 _site_valid_domain() {
   local d="$1"
+  _site_input_is_ip "$d" && return 1
   [[ ${#d} -le 253 ]] || return 1
   [[ "$d" =~ ^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9-]{2,63}$ ]] || return 1
   [[ "$d" == *.* ]]
@@ -8401,19 +9007,49 @@ _site_ufw_has_public() {
 }
 
 _site_prompt_domain() {
-  [[ -n "$SITE_DOMAIN" ]] && return 0
+  if [[ -n "$SITE_DOMAIN" ]]; then
+    SITE_DOMAIN="$(_site_normalize_domain_input "$SITE_DOMAIN")"
+    if _site_input_is_ip "$SITE_DOMAIN"; then
+      _site_ip_hint
+      SITE_DOMAIN=""
+      if [[ "${CLI_ASSUME_YES:-0}" -eq 1 ]] || ! _tty_usable; then
+        return 1
+      fi
+    else
+      return 0
+    fi
+  fi
   _site_load_state || true
-  [[ -n "$SITE_DOMAIN" ]] && return 0
+  if [[ -n "$SITE_DOMAIN" ]]; then
+    SITE_DOMAIN="$(_site_normalize_domain_input "$SITE_DOMAIN")"
+    if _site_input_is_ip "$SITE_DOMAIN"; then
+      _site_ip_hint
+      SITE_DOMAIN=""
+    else
+      return 0
+    fi
+  fi
   if [[ "${CLI_ASSUME_YES:-0}" -eq 0 ]] && _tty_usable; then
     echo "Нужен поддомен, который смотрит на IP этой ноды (A-запись, в Cloudflare — серое облако «DNS only»)."
-    prompt_user 'Поддомен ноды (например, cdn.example.ru): ' SITE_DOMAIN
-    SITE_DOMAIN="$(tr -d ' \r' <<<"$SITE_DOMAIN")"; SITE_DOMAIN="${SITE_DOMAIN,,}"
+    while true; do
+      prompt_user 'Поддомен ноды (например, cdn.example.ru): ' SITE_DOMAIN
+      SITE_DOMAIN="$(_site_normalize_domain_input "$SITE_DOMAIN")"
+      if [[ -z "$SITE_DOMAIN" ]]; then
+        return 1
+      fi
+      if _site_input_is_ip "$SITE_DOMAIN"; then
+        _site_ip_hint
+        SITE_DOMAIN=""
+        continue
+      fi
+      break
+    done
     if [[ -z "$SITE_EMAIL" ]]; then
       prompt_user 'E-mail для Let'"'"'s Encrypt (Enter — без почты): ' SITE_EMAIL
       SITE_EMAIL="$(tr -d ' \r' <<<"$SITE_EMAIL")"
     fi
   fi
-  [[ -n "$SITE_DOMAIN" ]]
+  [[ -n "$SITE_DOMAIN" ]] && ! _site_input_is_ip "$SITE_DOMAIN"
 }
 
 _site_check_dns() {
@@ -8634,9 +9270,12 @@ _site_change_domain_interactive() {
   local d=""
   while true; do
     prompt_user 'Новый поддомен ноды (например, www.example.ru; Enter — назад): ' d
-    d="$(tr -d ' \r' <<<"$d")"
-    d="${d%.}"; d="${d,,}"
+    d="$(_site_normalize_domain_input "$d")"
     [[ -n "$d" ]] || return 1
+    if _site_input_is_ip "$d"; then
+      _site_ip_hint
+      continue
+    fi
     if ! _site_valid_domain "$d"; then
       err "Некорректный домен: ${d} (нужно вида node.example.ru; кириллицу — в punycode xn--…)"
       continue
@@ -8701,6 +9340,17 @@ configure_site() {
     return 0
   fi
   SITE_DOMAIN="${SITE_DOMAIN%.}"; SITE_DOMAIN="${SITE_DOMAIN,,}"
+  if _site_input_is_ip "$SITE_DOMAIN"; then
+    _site_ip_hint
+    if [[ "${CLI_ASSUME_YES:-0}" -eq 0 ]] && _tty_usable && [[ "${DRY_RUN:-0}" -eq 0 ]]; then
+      if ! _site_change_domain_interactive; then
+        return 1
+      fi
+      SITE_DOMAIN="${SITE_DOMAIN%.}"; SITE_DOMAIN="${SITE_DOMAIN,,}"
+    else
+      return 1
+    fi
+  fi
   if ! _site_valid_domain "$SITE_DOMAIN"; then
     err "Некорректный домен: ${SITE_DOMAIN} (нужно вида node.example.ru; кириллицу — в punycode xn--…)"
     return 1
@@ -11319,6 +11969,9 @@ main() {
     exit 0
   fi
 
+  # v2.9.1 speedtest — read-only, до миграций, Xray не трогаем
+  if [[ "$DO_SPEEDTEST" -eq 1 ]]; then run_speedtest || exit $?; exit 0; fi
+
   # v2.9.0 one-shot инструменты (до миграций: ничего лишнего на живой ноде не запускают)
   if [[ "$DO_FIND_SNI" -eq 1 ]]; then run_find_sni; exit $?; fi
   if [[ "$DO_FREEZE_TEST" -eq 1 ]]; then run_freeze_test; exit 0; fi
@@ -11357,12 +12010,12 @@ main() {
 
   # v2.8.1 one-time migration on existing nodes (not for read-only audit / dpi / rollback / dry-run)
   if [[ "$(id -u)" -eq 0 && "$DRY_RUN" -eq 0 && "$DO_AUDIT" -eq 0 && "$DO_DPI_CHECK" -eq 0 \
-        && "$DO_STATUS_ONLY" -eq 0 && "$DO_ROLLBACK" -eq 0 && ! -f "$BOOT_ORDER_MARKER" ]]; then
+        && "$DO_SPEEDTEST" -eq 0 && "$DO_STATUS_ONLY" -eq 0 && "$DO_ROLLBACK" -eq 0 && ! -f "$BOOT_ORDER_MARKER" ]]; then
     migrate_boot_order 0 || warn "Миграция порядка запуска firewall не завершена — повтор: sudo gorecshit --fix-boot"
   fi
   # v2.8.3: сайт public на ноде держит 443 → selfsteal (ничего не делает, если режим уже selfsteal)
   if [[ "$(id -u)" -eq 0 && "$DRY_RUN" -eq 0 && "$DO_AUDIT" -eq 0 && "$DO_DPI_CHECK" -eq 0 \
-        && "$DO_STATUS_ONLY" -eq 0 && "$DO_ROLLBACK" -eq 0 && "$DO_SITE_ONLY" -eq 0 && "$DO_SITE" -eq 0 ]]; then
+        && "$DO_SPEEDTEST" -eq 0 && "$DO_STATUS_ONLY" -eq 0 && "$DO_ROLLBACK" -eq 0 && "$DO_SITE_ONLY" -eq 0 && "$DO_SITE" -eq 0 ]]; then
     site_fix_443 0 || warn "Сайт-маскировка не переведена в selfsteal — повтор: sudo gorecshit --site-fix-443"
   fi
 
@@ -11370,7 +12023,7 @@ main() {
   # Also open menu when invoked as `gorecshit` with zero args (even if not a TTY? require TTY)
   if [[ "$ASSUME_YES" -eq 0 && "$DO_ROLLBACK" -eq 0 && "$CHECK_ONLY" -eq 0 \
         && "$DO_REFRESH_LISTS_ONLY" -eq 0 && "$DO_STATUS_ONLY" -eq 0 && "$DO_DPI_CHECK" -eq 0 \
-        && "$DO_AUDIT" -eq 0 \
+        && "$DO_AUDIT" -eq 0 && "$DO_SPEEDTEST" -eq 0 \
         && "$DO_FINGERPRINT_ONLY" -eq 0 \
         && "$DO_SITE_ONLY" -eq 0 \
         && "$DO_UPDATE_ONLY" -eq 0 \
