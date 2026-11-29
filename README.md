@@ -2,7 +2,7 @@
 
 Однокомандное hardening-окружение для **нод Remnawave** (Debian 11+ / Ubuntu 20.04+).
 
-**Версия: 2.10.2**
+**Версия: 2.10.3**
 
 📍 **[Карта: как вычисляют VPN-ноду и что закрывает gorecshit](docs/detection-vectors.md)** — активное зондирование, DPI, Shodan/Censys, порты, IPv6, PTR, abuse и т.д.
 
@@ -246,6 +246,14 @@ sudo gorecshit --stealth
 ```
 
 ## Changelog
+
+### v2.10.3 — XHTTP и сайт-маскировка REALITY на одном домене
+
+`--xhttp-nginx` больше не отказывается сразу, если домен уже стоит как сайт-маскировка REALITY (`/etc/nginx/conf.d/gorecshit-site.conf` / `site.env`).
+
+- Если публичный 443 держит Xray/REALITY (типичный selfsteal: nginx только на `127.0.0.1:9443`), режим **по-прежнему отказывается**: nginx не может занять 443, не сломав REALITY. В ошибке написано, что делать (другая нода/IP или сначала убрать inbound REALITY с 443).
+- Если 443 свободен или его уже слушает nginx (режим public), скрипт **предупреждает**, что перезапишет, и спрашивает `[y/N]`. Без терминала нужно `--yes` или `--xhttp-force`. Конфиг и `site.env` сохраняются в `/var/lib/gorecshit/xhttp-backups/` и в бэкап запуска; `nginx -t` с откатом при ошибке; `--rollback` возвращает сайт-маскировку. В `site.env` отмечается `SITE_REPLACED_BY=xhttp`.
+- NODE_PORT не меняется. Аудит, `--site-fix-443` и обновление новостей сайта-маскировки учитывают перевод домена в XHTTP.
 
 ### v2.10.2 — проверка ключа nginx.org принимала не весь nginx_signing.key
 
@@ -601,6 +609,7 @@ sudo bash install.sh --panel-ip X.X.X.X --modules ufw,blocklist,hide_ports,anti_
 | `--xhttp-site [T]` | Позже: сменить только сайт на `/` (`none`/`random`/шаблон), без аргумента предлагает выбрать. |
 | `--xhttp-json` | Снова показать JSON для панели (файлы в `/var/lib/gorecshit/`). |
 | `--xhttp-skip-dns-check` | Не проверять A-запись. |
+| `--xhttp-force` | Перезаписать сайт-маскировку REALITY на этом домене после предупреждения (как `--yes`). Если 443 держит Xray/REALITY — всё равно отказ. |
 | `--stealth` | Скрыть отпечатки сервера (баннеры/MOTD/ICMP FP/…); спросит перед рискованным. |
 | `--update` | Самообновление `install.sh` → `/usr/local/sbin/gorecshit` (GitHub, fallback jsDelivr). |
 | `--rollback` / `--uninstall` | Откат из бэкапа. |

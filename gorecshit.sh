@@ -8,7 +8,7 @@
 # Does NOT restart Docker while remnanode/xray is live. Does NOT deploy itself.
 set -Eeuo pipefail
 
-VERSION="2.10.2"
+VERSION="2.10.3"
 SCRIPT_NAME="gorecshit"
 BACKUP_ROOT="/root/hardening-backups"
 # scanner-block ipset: one definition for the refresh script, ufw drop-in and repair (v2.8.1)
@@ -76,6 +76,7 @@ DO_SITE=0                # module "site" (needs --site-domain)
 DO_SITE_ONLY=0           # --site / menu 10: run only the site module
 SITE_STANDALONE=0
 SITE_DOMAIN=""           # --site-domain node.example.ru
+SITE_REPLACED_BY=""      # xhttp — домен переведён с сайта-маскировки REALITY
 SITE_EMAIL=""            # --site-email (Let's Encrypt account, optional)
 SITE_THEME=""            # --site-theme random|it|photo|…|travel (пусто = random при первой установке)
 SITE_MODE="auto"         # --site-mode auto|selfsteal|public
@@ -140,6 +141,10 @@ XH_THEME=""               # --xhttp-theme none|random|<шаблон>
 XH_SITE_SWITCH=""         # значение --xhttp-site
 XH_SEED=""
 XH_SKIP_DNS=0             # --xhttp-skip-dns-check
+XH_FORCE=0                # --xhttp-force: перезаписать сайт-маскировку REALITY без [y/N]
+XH_TAKEOVER_SITE=0        # домен занят gorecshit-site.conf, пользователь подтвердил перезапись
+XH_TAKEOVER_CONF_BAK=""
+XH_TAKEOVER_STATE_BAK=""
 XH_THEME_DONE="none"
 # v2.9.0 защита от обнаружения (всё opt-in, кроме аудита)
 DO_FIND_SNI=0             # --find-sni [IP]: соседи по /24 с TLS1.3+h2 (только чтение)
@@ -431,6 +436,8 @@ VLESS XHTTP via nginx + TLS (v2.10.0, direct, no CDN; menu 13):
   --xhttp-site [T]           Later: switch only the site on / (none|random|template); asks if omitted
   --xhttp-json               Print the panel JSON again (saved in /var/lib/gorecshit/xhttp-D-*.json)
   --xhttp-skip-dns-check     Skip the A-record check
+  --xhttp-force              Overwrite the REALITY decoy site on this domain after a warning
+                             (same consent as --yes). If Xray/REALITY holds 443, still refused.
   --stealth                  Hide server fingerprints (SSH banner/MOTD/TTL/ICMP FP; ask before risky)
   --rollback / --uninstall   Restore latest backup under /root/hardening-backups/
   -h, --help                 Show this help
@@ -898,6 +905,7 @@ parse_args() {
         fi ;;
       --xhttp-json) DO_XHTTP_JSON=1; shift ;;
       --xhttp-skip-dns-check) XH_SKIP_DNS=1; shift ;;
+      --xhttp-force) XH_FORCE=1; shift ;;
       --dpi-check) DO_DPI_CHECK=1; shift ;;
       --audit) DO_AUDIT=1; shift ;;
       --stealth) DO_FINGERPRINT_ONLY=1; shift ;;
@@ -4199,11 +4207,195 @@ _xh_prompt_domain() {
   done
 }
 
+_site_replaced_by_xhttp() {
+  # rc 0 — домен сайта-маскировки уже переведён в XHTTP (меню 13)
+  [[ "${SITE_REPLACED_BY:-}" == "xhttp" ]] && return 0
+  [[ -f "$SITE_STATE_FILE" ]] || return 1
+  [[ "$(sed -n 's/^SITE_REPLACED_BY=//p' "$SITE_STATE_FILE" 2>/dev/null | head -1)" == "xhttp" ]]
+}
+
+_xh_decoy_conf_has_domain() {
+  local d="$1" re
+  [[ -f "$SITE_NGINX_CONF" ]] || return 1
+  re="${d//./\\.}"
+  grep -qE "server_name[[:space:]]+([^;]*[[:space:]])?${re}([[:space:]]|;)" "$SITE_NGINX_CONF"
+}
+
+_xh_decoy_state_domain() {
+  sed -n 's/^SITE_DOMAIN=//p' "$SITE_STATE_FILE" 2>/dev/null | head -1 | tr '[:upper:]' '[:lower:]'
+}
+
+_xh_decoy_uses_domain() {
+  # домен указан в gorecshit-site.conf (server_name) или в /var/lib/gorecshit/site.env
+  local d="${1,,}" sd
+  _xh_decoy_conf_has_domain "$1" && return 0
+  sd="$(_xh_decoy_state_domain)"
+  [[ -n "$sd" && "$sd" == "$d" ]]
+}
+
+_xh_decoy_mode_of() {
+  if _site_conf_has_public443; then printf '%s' public; return 0; fi
+  local m
+  m="$(sed -n 's/^SITE_MODE_ACTIVE=//p' "$SITE_STATE_FILE" 2>/dev/null | head -1)"
+  printf '%s' "${m:-selfsteal}"
+}
+
+_xh_decoy_listen_desc() {
+  local mode listen port
+  listen="$(sed -n 's/^SITE_LISTEN=//p' "$SITE_STATE_FILE" 2>/dev/null | head -1)"
+  port="$(sed -n 's/^SITE_PORT=//p' "$SITE_STATE_FILE" 2>/dev/null | head -1)"
+  listen="${listen:-127.0.0.1}"
+  port="${port:-9443}"
+  mode="$(_xh_decoy_mode_of)"
+  if [[ "$mode" == public ]]; then
+    printf 'режим public: nginx слушает публичный 443 и %s:%s' "$listen" "$port"
+  else
+    printf 'режим selfsteal: nginx слушает %s:%s (и :80 для сертификата), публичный 443 не занимает' "$listen" "$port"
+  fi
+}
+
+_xh_refuse_decoy_xray443() {
+  # 443 держит Xray/REALITY — nginx туда не поставить, не ломая ноду
+  local o="$1" np
+  np="$(_xh_node_port)"
+  err "Домен ${XH_DOMAIN} — это сайт-маскировка REALITY (${SITE_NGINX_CONF}, $(_xh_decoy_listen_desc))."
+  echo "Публичный 443 сейчас держит «${o}» (REALITY). Режим XHTTP ставит nginx на 443: два сервиса на одном 443 не уживаются."
+  echo "Если отдать 443 nginx, REALITY на этой ноде перестанет работать, клиенты отвалятся. Ничего не перезаписываю, чтобы не сломать ноду."
+  echo
+  echo "Что можно сделать:"
+  echo "  • взять другой поддомен и другую ноду (другой IP) для XHTTP — REALITY останется здесь;"
+  echo "  • либо в панели убрать у этой ноды inbound REALITY с порта 443, дождаться, пока 443 освободится,"
+  echo "    и снова запустить: sudo gorecshit --xhttp-nginx --xhttp-domain ${XH_DOMAIN}"
+  echo "    Тогда скрипт снимет сайт-маскировку и поставит XHTTP на 443 — но только после предупреждения и подтверждения."
+  if [[ -n "$np" ]]; then
+    echo "NODE_PORT ${np} (канал панель ↔ нода) не трогается в любом случае."
+  fi
+  return 1
+}
+
+_xh_confirm_decoy_takeover() {
+  # 443 свободен или его держит nginx: можно снять сайт-маскировку и отдать домен XHTTP
+  local o443="${1:-}" ans="" listen port root np
+  listen="$(sed -n 's/^SITE_LISTEN=//p' "$SITE_STATE_FILE" 2>/dev/null | head -1)"
+  port="$(sed -n 's/^SITE_PORT=//p' "$SITE_STATE_FILE" 2>/dev/null | head -1)"
+  root="$(sed -n 's/^SITE_ROOT=//p' "$SITE_STATE_FILE" 2>/dev/null | head -1)"
+  listen="${listen:-127.0.0.1}"
+  port="${port:-9443}"
+  root="${root:-/var/www/${XH_DOMAIN}}"
+  np="$(_xh_node_port)"
+
+  warn "Домен ${XH_DOMAIN} уже занят сайтом-маскировкой REALITY."
+  echo "  конфиг: ${SITE_NGINX_CONF} ($(_xh_decoy_listen_desc))"
+  echo "  состояние: ${SITE_STATE_FILE}"
+  echo "  файлы сайта: ${root}"
+  if [[ -n "$o443" ]]; then
+    echo "  сейчас 443 слушает «${o443}»"
+  else
+    echo "  сейчас публичный 443 свободен"
+  fi
+  echo
+  echo "Один и тот же домен не может одновременно быть target/serverName для REALITY и принимать XHTTP через nginx на 443."
+  echo
+  echo "Что будет сделано после подтверждения:"
+  echo "  • копия ${SITE_NGINX_CONF} и ${SITE_STATE_FILE} → ${XH_BACKUP_DIR}/ (и в бэкап запуска)"
+  echo "  • ${SITE_NGINX_CONF} будет снят: nginx перестанет слушать ${listen}:${port} для этого домена"
+  echo "  • вместо него будет записан XHTTP-конфиг $(_xh_conf_file "$XH_DOMAIN") (nginx на 80 и публичном 443)"
+  echo "  • в ${SITE_STATE_FILE} будет отмечено, что домен перешёл в XHTTP"
+  echo
+  echo "Что сломается:"
+  echo "  • REALITY, если в профиле target=${listen}:${port} и serverNames=[${XH_DOMAIN}], перестанет отдавать сайт (порт ${port} больше не слушается)"
+  echo "  • после этого nginx займёт 443 — включить REALITY на 443 на этой же ноде уже не получится"
+  if [[ -z "$o443" ]] && _site_remnanode_present; then
+    echo "  • на ноде есть remnanode, сейчас 443 свободен: после установки nginx займёт 443, и REALITY на этом IP больше не сможет его слушать"
+  fi
+  if [[ -n "$np" ]]; then
+    echo "  • NODE_PORT ${np} не меняется (панель ↔ нода как было)"
+  fi
+  echo "Откат этого запуска: sudo gorecshit --rollback  (вернёт сайт-маскировку из бэкапа)"
+  echo "В панели потом: убрать inbound REALITY на 443 для этой ноды и добавить VLESS XHTTP (JSON скрипт выведет в конце)."
+  echo
+
+  if [[ "${DRY_RUN:-0}" -eq 1 ]]; then
+    printf '%b[DRY]%b после подтверждения перезапишу сайт-маскировку REALITY на XHTTP (443 → nginx)\n' "${C_YEL}" "${C_RESET}"
+    XH_TAKEOVER_SITE=1
+    return 0
+  fi
+  if [[ "${XH_FORCE:-0}" -eq 1 || "${CLI_ASSUME_YES:-0}" -eq 1 ]]; then
+    log "Подтверждено (--yes / --xhttp-force): снимаю сайт-маскировку REALITY и ставлю XHTTP на 443"
+    XH_TAKEOVER_SITE=1
+    return 0
+  fi
+  if _tty_usable; then
+    prompt_user "Перезаписать сайт-маскировку и поставить XHTTP на 443? [y/N] " ans
+    if [[ "$ans" =~ ^[YyДд]$ ]]; then
+      XH_TAKEOVER_SITE=1
+      return 0
+    fi
+    warn "Отменено — сайт-маскировка REALITY не тронут, XHTTP не установлен"
+    return 1
+  fi
+  err "Чтобы перезаписать сайт-маскировку, подтвердите в терминале или добавьте --yes либо --xhttp-force"
+  return 1
+}
+
+_xh_takeover_decoy() {
+  # снять gorecshit-site.conf, пометить site.env; вызывается после подтверждения, до записи XHTTP-конфига
+  local ts dst_conf="" dst_state=""
+  mkdir -p "$XH_BACKUP_DIR"
+  ts="$(date +%Y%m%d-%H%M%S-%N)"
+  if [[ -f "$SITE_NGINX_CONF" ]]; then
+    dst_conf="${XH_BACKUP_DIR}/gorecshit-site.conf.${ts}.$$"
+    cp -a "$SITE_NGINX_CONF" "$dst_conf"
+    backup_file "$SITE_NGINX_CONF"
+    rm -f "$SITE_NGINX_CONF"
+    XH_TAKEOVER_CONF_BAK="$dst_conf"
+    ok "Сайт-маскировка: ${SITE_NGINX_CONF} сохранён в ${dst_conf} и снят, чтобы не конфликтовать с XHTTP на 80/443"
+  fi
+  if [[ -f "$SITE_STATE_FILE" ]]; then
+    dst_state="${XH_BACKUP_DIR}/site.env.${ts}.$$"
+    cp -a "$SITE_STATE_FILE" "$dst_state"
+    backup_file "$SITE_STATE_FILE"
+    XH_TAKEOVER_STATE_BAK="$dst_state"
+    if grep -q '^SITE_REPLACED_BY=' "$SITE_STATE_FILE"; then
+      sed -i 's/^SITE_REPLACED_BY=.*/SITE_REPLACED_BY=xhttp/' "$SITE_STATE_FILE"
+    else
+      printf '\nSITE_REPLACED_BY=xhttp\n' >>"$SITE_STATE_FILE"
+    fi
+    if grep -q '^SITE_REPLACED_BACKUP=' "$SITE_STATE_FILE"; then
+      sed -i "s|^SITE_REPLACED_BACKUP=.*|SITE_REPLACED_BACKUP=${dst_conf}|" "$SITE_STATE_FILE"
+    else
+      printf 'SITE_REPLACED_BACKUP=%s\n' "$dst_conf" >>"$SITE_STATE_FILE"
+    fi
+    SITE_REPLACED_BY=xhttp
+  fi
+  return 0
+}
+
+_xh_restore_decoy() {
+  # вернуть сайт-маскировку, если XHTTP не доехал (nginx -t / сертификат)
+  [[ "${XH_TAKEOVER_SITE:-0}" -eq 1 ]] || return 0
+  if [[ -n "${XH_TAKEOVER_CONF_BAK:-}" && -f "$XH_TAKEOVER_CONF_BAK" ]]; then
+    cp -a "$XH_TAKEOVER_CONF_BAK" "$SITE_NGINX_CONF"
+    ok "Вернул сайт-маскировку REALITY: ${SITE_NGINX_CONF}"
+  fi
+  if [[ -n "${XH_TAKEOVER_STATE_BAK:-}" && -f "$XH_TAKEOVER_STATE_BAK" ]]; then
+    cp -a "$XH_TAKEOVER_STATE_BAK" "$SITE_STATE_FILE"
+    SITE_REPLACED_BY="$(sed -n 's/^SITE_REPLACED_BY=//p' "$SITE_STATE_FILE" 2>/dev/null | head -1)"
+  fi
+  if command -v nginx >/dev/null 2>&1 && nginx -t >/dev/null 2>&1; then
+    _xh_nginx_reload >/dev/null 2>&1 || true
+  fi
+}
+
 _xh_check_ports() {
   # rc 1 — конфликт, который ломает Xray или nginx
   local o np
   o="$(_site_port_owner 443)"
   if [[ -n "$o" && "$o" != nginx* ]]; then
+    if _xh_decoy_uses_domain "$XH_DOMAIN"; then
+      _xh_refuse_decoy_xray443 "$o"
+      return 1
+    fi
     err "443 занят «${o}». Этот режим ставит nginx на публичный 443 (TLS), Xray остаётся на 127.0.0.1:${XH_PORT}."
     err "Если это Xray (REALITY на 443) — уберите inbound на 443 из профиля этой ноды или используйте другую ноду."
     return 1
@@ -4223,9 +4415,8 @@ _xh_check_ports() {
     err "Порт ${XH_PORT} занят «${o}», а не Xray — выберите другой (--xhttp-port)"
     return 1
   fi
-  if [[ -f "$SITE_NGINX_CONF" ]] && grep -qE "server_name[[:space:]]+([^;]*[[:space:]])?${XH_DOMAIN//./\\.}([[:space:]]|;)" "$SITE_NGINX_CONF"; then
-    err "Домен ${XH_DOMAIN} уже занят сайтом-маскировкой REALITY (${SITE_NGINX_CONF}). Для XHTTP нужен отдельный поддомен."
-    return 1
+  if _xh_decoy_uses_domain "$XH_DOMAIN"; then
+    _xh_confirm_decoy_takeover "$o" || return 1
   fi
   return 0
 }
@@ -4315,9 +4506,7 @@ xhttp_nginx_setup() {
   else
     log "NODE_PORT: /opt/remnanode/.env не найден — ничего не меняю"
   fi
-  if [[ "${DRY_RUN:-0}" -eq 0 ]]; then
-    _xh_check_ports || return 1
-  fi
+  _xh_check_ports || return 1
 
   # --- сайт на / ---
   if [[ -z "$XH_THEME" ]]; then
@@ -4358,6 +4547,10 @@ xhttp_nginx_setup() {
   fi
   mkdir -p "${XH_ACME_ROOT}/.well-known/acme-challenge"
 
+  if [[ "${XH_TAKEOVER_SITE:-0}" -eq 1 ]]; then
+    _xh_takeover_decoy || return 1
+  fi
+
   # UFW: 80 нужен для HTTP-01 (правило добавляется в user-rules, порядок scanner-block → ufw не меняется)
   if _site_ufw_active && ! _site_ufw_has_public 80; then
     ufw allow 80/tcp comment 'gorecshit-xhttp-80' >/dev/null 2>&1 && ufw80=1
@@ -4367,6 +4560,7 @@ xhttp_nginx_setup() {
   # --- 4) сертификат ---
   if [[ ! -s "${live}/fullchain.pem" ]] || ! openssl x509 -checkend $((30 * 86400)) -noout -in "${live}/fullchain.pem" >/dev/null 2>&1; then
     if ! _xh_apply_conf "$XH_DOMAIN" "$(_xh_render_conf "$XH_DOMAIN" "$XH_PATH" "$XH_PORT" acme none)"; then
+      _xh_restore_decoy
       return 1
     fi
     [[ -s "${live}/fullchain.pem" ]] || cert_new=1
@@ -4384,6 +4578,7 @@ xhttp_nginx_setup() {
         if nginx -t >/dev/null 2>&1; then _xh_nginx_reload >/dev/null 2>&1 || true; fi
       fi
       if [[ "$ufw80" -eq 1 ]]; then ufw --force delete allow 80/tcp >/dev/null 2>&1 || true; fi
+      _xh_restore_decoy
       return 1
     fi
     ok "Сертификат: ${live}/fullchain.pem (до $(openssl x509 -enddate -noout -in "${live}/fullchain.pem" | cut -d= -f2))"
@@ -4411,6 +4606,7 @@ xhttp_nginx_setup() {
   # --- 5) полный конфиг ---
   if ! _xh_apply_conf "$XH_DOMAIN" "$(_xh_render_conf "$XH_DOMAIN" "$XH_PATH" "$XH_PORT" full "$XH_THEME_DONE")"; then
     _xh_site_restore_prev "$XH_DOMAIN"
+    _xh_restore_decoy
     return 1
   fi
   rm -rf "/var/www/${XH_DOMAIN}.prev"
@@ -9859,6 +10055,7 @@ _site_load_state() {
       SITE_EPOCH) SITE_EPOCH="$v" ;;
       SITE_TRAP) SITE_TRAP="$v" ;;
       SITE_HTTP_PAGE) [[ -n "$SITE_HTTP_PAGE_SET" ]] || SITE_HTTP_PAGE="$v" ;;
+      SITE_REPLACED_BY) SITE_REPLACED_BY="$v" ;;
     esac
   done <"$SITE_STATE_FILE"
   return 0
@@ -10670,6 +10867,11 @@ _audit_site() {
     _audit_info "gorecshit --site-domain node.example.ru   |   меню → 10"
     return 0
   fi
+  if _site_replaced_by_xhttp; then
+    _audit_info "Домен ${SITE_DOMAIN} переведён с сайта-маскировки REALITY на VLESS XHTTP через nginx (меню 13)."
+    _audit_info "Локальный ${SITE_LISTEN:-127.0.0.1}:${SITE_PORT:-9443} больше не слушается; 443 держит nginx. JSON: gorecshit --xhttp-json --xhttp-domain ${SITE_DOMAIN}"
+    return 0
+  fi
   local d="$SITE_DOMAIN" live="/etc/letsencrypt/live/${SITE_DOMAIN}/fullchain.pem" end
   _audit_info "Домен: ${d}  режим: ${SITE_MODE_ACTIVE}  локально: ${SITE_LISTEN}:${SITE_PORT}$([[ "$SITE_PP" -eq 1 ]] && echo ' (proxy_protocol, xver=1)')"
   _audit_info "Шаблон: ${SITE_THEME:-?} ($(_site_theme_title "${SITE_THEME:-?}"))${SITE_BRAND:+ «${SITE_BRAND}»}${SITE_CITY:+, ${SITE_CITY}}  сид: ${SITE_SEED:-?}  · новый случайный: gorecshit --site-regen"
@@ -10773,6 +10975,10 @@ site_fix_443() {
   # $1=1 — явный --site-fix-443 (подробно; переводит даже без remnanode).
   # $1=0 — авто-хук (--fix-boot / после --update / любой запуск от root): только public + remnanode.
   local explicit="${1:-0}"
+  if _site_replaced_by_xhttp; then
+    [[ "$explicit" -eq 1 ]] && log "Сайт-маскировка REALITY для этого домена уже переведена в XHTTP (меню 13) — 443 держит nginx, --site-fix-443 не нужен"
+    return 0
+  fi
   if [[ ! -f "$SITE_STATE_FILE" && ! -f "$SITE_NGINX_CONF" ]]; then
     [[ "$explicit" -eq 1 ]] && log "Сайт-маскировка не установлена — освобождать 443 не нужно"
     return 0
@@ -11729,6 +11935,10 @@ site_refresh_content() {
     warn "Сайт-маскировка не установлена (меню 10) — обновлять нечего"
     return 0
   fi
+  if _site_replaced_by_xhttp; then
+    warn "Домен ${SITE_DOMAIN} переведён на XHTTP — новости сайта-маскировки не обновляю. Сменить сайт: sudo gorecshit --xhttp-site"
+    return 0
+  fi
   local root="${SITE_ROOT:-/var/www/${SITE_DOMAIN}}"
   if [[ ! -f "${root}/404.html" ]]; then
     warn "Нет ${root}/404.html — пересоздайте сайт: sudo gorecshit --site-domain ${SITE_DOMAIN}"
@@ -12425,6 +12635,10 @@ site_alive_set() {
     _gs_timer_set gorecshit-site-refresh off || return 1
     ok "«Живой» сайт выключен (уже опубликованные новости остаются)"
     return 0
+  fi
+  if _site_replaced_by_xhttp; then
+    err "Домен переведён на XHTTP. «Живой» сайт-маскировка здесь больше не используется."
+    return 1
   fi
   if [[ ! -f "$SITE_STATE_FILE" && "$DRY_RUN" -eq 0 ]]; then err "Сайт-маскировка не установлена (меню 10)"; return 1; fi
   echo "Раз в сутки в случайное время: новость примерно раз в ${nd} дн. (тексты нейтральные, без сети), lastmod в sitemap.xml, rss.xml."
