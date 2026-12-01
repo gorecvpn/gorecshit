@@ -8,7 +8,7 @@
 # Does NOT restart Docker while remnanode/xray is live. Does NOT deploy itself.
 set -Eeuo pipefail
 
-VERSION="2.10.4"
+VERSION="2.10.5"
 SCRIPT_NAME="gorecshit"
 BACKUP_ROOT="/root/hardening-backups"
 # scanner-block ipset: one definition for the refresh script, ufw drop-in and repair (v2.8.1)
@@ -3274,8 +3274,36 @@ _speedtest_ookla_url() {
   printf '%s/ookla-speedtest-%s-linux-%s.tgz' "$OOKLA_SPEEDTEST_BASE" "$OOKLA_SPEEDTEST_VERSION" "$a"
 }
 
+_speedtest_tmpdir() {
+  # не /tmp: на нодах часто noexec, проверка бинарника оттуда падает
+  local d base opts
+  for base in /var/tmp /root /var/lib/gorecshit; do
+    [[ -d "$base" && -w "$base" ]] || continue
+    d="$(mktemp -d "${base}/gorecshit-speedtest.XXXXXX" 2>/dev/null)" || continue
+    [[ -n "$d" && -d "$d" ]] || continue
+    opts="$(findmnt -n -o OPTIONS -T "$d" 2>/dev/null || true)"
+    if [[ "$opts" == *noexec* ]]; then
+      rmdir "$d" 2>/dev/null || true
+      continue
+    fi
+    printf '%s' "$d"
+    return 0
+  done
+  d="$(mktemp -d /tmp/gorecshit-speedtest.XXXXXX 2>/dev/null || mktemp -d)"
+  printf '%s' "$d"
+}
+
+_speedtest_ookla_verout() {
+  # вывод --version с флагами лицензии; без pipefail+grep -q (SIGPIPE)
+  local bin="$1" out
+  [[ -n "$bin" && -x "$bin" ]] || return 1
+  out="$("$bin" --accept-license --accept-gdpr --version 2>&1)" || return 1
+  grep -qi 'Ookla' <<<"$out" || return 1
+  printf '%s' "$out"
+}
+
 _speedtest_find_ookla() {
-  local c
+  local c ver
   local -a cands=()
   if command -v speedtest >/dev/null 2>&1; then
     cands+=("$(command -v speedtest)")
@@ -3288,10 +3316,9 @@ _speedtest_find_ookla() {
   [[ ${#cands[@]} -gt 0 ]] || return 1
   for c in "${cands[@]}"; do
     [[ -n "$c" && -x "$c" ]] || continue
-    if "$c" --version 2>&1 | grep -qi 'Ookla'; then
-      printf '%s' "$c"
-      return 0
-    fi
+    ver="$(_speedtest_ookla_verout "$c")" || continue
+    printf '%s' "$c"
+    return 0
   done
   return 1
 }
@@ -3516,7 +3543,9 @@ _speedtest_offer_ookla() {
 }
 
 _speedtest_install_ookla() {
-  local url tgz dest="/usr/local/bin/speedtest" ex
+  # качает официальный tgz, ставит в /usr/local/bin/speedtest (0755)
+  local url tgz dest="/usr/local/bin/speedtest" ex work="" curlout="" http="" size="" ctype=""
+  local members="" member="" bin="" ver="" curlerr="" tarerr="" fdesc=""
   url="$(_speedtest_ookla_url)" || {
     err "Для архитектуры $(uname -m) нет официального tgz Ookla (нужны x86_64 или aarch64)."
     return 1
@@ -3529,34 +3558,75 @@ _speedtest_install_ookla() {
     printf '%b[DRY]%b curl %s → %s\n' "${C_YEL}" "${C_RESET}" "$url" "$dest"
     return 0
   fi
-  tgz="${SPEEDTEST_TMP}/ookla.tgz"
-  ex="${SPEEDTEST_TMP}/extract"
+  if ! command -v tar >/dev/null 2>&1; then
+    err "Нужен tar, чтобы распаковать архив Ookla"
+    return 1
+  fi
+  work="$(_speedtest_tmpdir)"
+  if [[ -z "$work" || ! -d "$work" ]]; then
+    err "Не удалось создать временный каталог для установки Ookla"
+    return 1
+  fi
+  tgz="${work}/ookla.tgz"
+  ex="${work}/extract"
+  curlerr="${work}/curl.err"
+  tarerr="${work}/tar.err"
   mkdir -p "$ex"
   log "Скачиваю официальный Speedtest CLI ${OOKLA_SPEEDTEST_VERSION}"
   log "URL: $url"
-  if ! curl -fsSL --connect-timeout 10 --max-time 60 -A "gorecshit-speedtest/${VERSION}" -o "$tgz" "$url"; then
-    err "Не удалось скачать $url"
+  curlout="$(curl -sS -fL --connect-timeout 10 --max-time 60     -A "gorecshit-speedtest/${VERSION}"     -o "$tgz" -w '%{http_code} %{size_download} %{content_type}'     "$url" 2>"$curlerr")" || {
+    err "Не удалось скачать $url (HTTP ${curlout%% *}, скачано ${curlout#* } байт)$( [[ -s "$curlerr" ]] && printf ': %s' "$(tr '\n' ' ' <"$curlerr")")"
+    rm -rf -- "$work"
+    return 1
+  }
+  http="${curlout%% *}"
+  ctype="${curlout##* }"
+  size="${curlout#* }"; size="${size%% *}"
+  [[ "$size" =~ ^[0-9]+$ ]] || size=0
+  if [[ "$size" -lt 100000 ]] || { command -v file >/dev/null 2>&1 && file -b "$tgz" | grep -qiE 'HTML|ASCII|text|empty'; }; then
+    fdesc="$(file -b "$tgz" 2>/dev/null || true)"
+    err "Скачанное не похоже на архив Ookla (HTTP ${http}, ${size} байт, тип «${ctype:-?}»${fdesc:+, file: ${fdesc}} ) — установка отменена"
+    rm -rf -- "$work"
     return 1
   fi
-  if ! tar -tzf "$tgz" 2>/dev/null | grep -qx 'speedtest'; then
-    err "В архиве нет бинарника speedtest — установка отменена"
+  # список файлов целиком, без «tar | grep -q»: при pipefail tar ловит SIGPIPE (141),
+  # и проверка ложно срывалась с «в архиве нет speedtest», хотя бинарник там есть.
+  members="$(tar -tzf "$tgz" 2>"$tarerr")" || {
+    err "tar не смог прочитать архив Ookla (HTTP ${http}, ${size} байт): $(head -c 200 "$tarerr" | tr '\n' ' ')"
+    rm -rf -- "$work"
+    return 1
+  }
+  member="$(printf '%s\n' "$members" | awk 'BEGIN{FS="/"} $0=="speedtest" || $0=="./speedtest" || $NF=="speedtest" { print; exit }')"
+  if [[ -z "$member" ]]; then
+    err "В архиве нет бинарника speedtest (HTTP ${http}, ${size} байт). Содержимое: $(printf '%s' "$members" | tr '\n' ' ')"
+    rm -rf -- "$work"
     return 1
   fi
-  if ! tar -xzf "$tgz" -C "$ex" speedtest; then
-    err "Не удалось распаковать архив Ookla"
+  if ! tar --no-same-owner -xzf "$tgz" -C "$ex" "$member" 2>"$tarerr"; then
+    err "Не удалось распаковать «${member}» из архива Ookla: $(head -c 200 "$tarerr" | tr '\n' ' ')"
+    rm -rf -- "$work"
     return 1
   fi
-  if [[ ! -f "$ex/speedtest" ]]; then
-    err "После распаковки нет файла speedtest"
+  bin="$(find "$ex" -type f -name speedtest -print -quit 2>/dev/null)"
+  if [[ -z "$bin" || ! -f "$bin" ]]; then
+    err "После распаковки нет файла speedtest (член архива: ${member})"
+    rm -rf -- "$work"
     return 1
   fi
-  install -m 0755 "$ex/speedtest" "$dest"
+  if ! install -m 0755 "$bin" "$dest"; then
+    err "Не удалось записать ${dest}"
+    rm -rf -- "$work"
+    return 1
+  fi
+  chmod 755 "$dest"
   hash -r 2>/dev/null || true
-  if ! "$dest" --version 2>&1 | grep -qi 'Ookla'; then
-    err "Установленный файл не похож на официальный Speedtest CLI Ookla"
+  ver="$(_speedtest_ookla_verout "$dest")" || {
+    err "Установленный ${dest} не запустился как Speedtest CLI Ookla (нужны --accept-license --accept-gdpr --version)"
+    rm -rf -- "$work"
     return 1
-  fi
-  ok "Установлен $dest ($("$dest" --version 2>&1 | head -1))"
+  }
+  rm -rf -- "$work"
+  ok "Установлен $dest (${ver%%$'\n'*})"
 }
 
 _speedtest_run_ookla() {
@@ -3653,7 +3723,7 @@ run_speedtest() {
     return 0
   fi
 
-  tmp="$(mktemp -d /tmp/gorecshit-speedtest.XXXXXX 2>/dev/null || mktemp -d)"
+  tmp="$(_speedtest_tmpdir)"
   SPEEDTEST_TMP="$tmp"
   # shellcheck disable=SC2064
   trap 'rm -rf -- "${SPEEDTEST_TMP:-}"; SPEEDTEST_TMP=""; trap - RETURN' RETURN
