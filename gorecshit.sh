@@ -8,7 +8,7 @@
 # Does NOT restart Docker while remnanode/xray is live. Does NOT deploy itself.
 set -Eeuo pipefail
 
-VERSION="2.10.5"
+VERSION="2.11.0"
 SCRIPT_NAME="gorecshit"
 BACKUP_ROOT="/root/hardening-backups"
 # scanner-block ipset: one definition for the refresh script, ufw drop-in and repair (v2.8.1)
@@ -144,6 +144,8 @@ XH_SITE_SWITCH=""         # значение --xhttp-site
 XH_SEED=""
 XH_SKIP_DNS=0             # --xhttp-skip-dns-check
 XH_FORCE=0                # --xhttp-force: перезаписать сайт-маскировку REALITY без [y/N]
+DO_SPEED_TUNE=0           # --speed-tune [all|sysctl|nginx]: BBR/буферы + nginx→Xray (меню 11 → 21)
+SPEED_TUNE_PART="all"
 XH_TAKEOVER_SITE=0        # домен занят gorecshit-site.conf, пользователь подтвердил перезапись
 XH_TAKEOVER_CONF_BAK=""
 XH_TAKEOVER_STATE_BAK=""
@@ -316,6 +318,7 @@ Usage:
   install.sh --audit                 # RU reachability + detectability self-audit (read-only)
   install.sh --speedtest [quick|full]  # server internet speed (download/upload/ping)
   install.sh --xhttp-nginx [--xhttp-domain D]  # VLESS XHTTP via nginx+TLS (no CDN) + panel JSON
+  install.sh --speed-tune [all|sysctl|nginx]   # node speed-up: BBR/fq/buffers + nginx→Xray (xhttp); add --dry-run for a plan
   install.sh --stealth               # hide server fingerprints (banners/MOTD/ICMP FP/…)
   install.sh --site-domain D [--site-email E]   # node subdomain + Let's Encrypt + decoy website
 
@@ -438,6 +441,9 @@ VLESS XHTTP via nginx + TLS (v2.10.0, direct, no CDN; menu 13):
   --xhttp-site [T]           Later: switch only the site on / (none|random|template); asks if omitted
   --xhttp-json               Print the panel JSON again (saved in /var/lib/gorecshit/xhttp-D-*.json)
   --xhttp-skip-dns-check     Skip the A-record check
+  --speed-tune [PART]        BBR+fq+buffers (/etc/sysctl.d/99-zz-bbr.conf) and nginx→Xray tuning for xhttp
+                             (upstream keepalive 64, no buffering, Connection "", 300s timeouts, http2).
+                             PART = all (default) | sysctl | nginx. Backups: /var/lib/gorecshit/. Use --dry-run for a plan.
   --xhttp-force              Overwrite the REALITY decoy site on this domain after a warning
                              (same consent as --yes). If Xray/REALITY holds 443, still refused.
   --stealth                  Hide server fingerprints (SSH banner/MOTD/TTL/ICMP FP; ask before risky)
@@ -908,6 +914,9 @@ parse_args() {
       --xhttp-json) DO_XHTTP_JSON=1; shift ;;
       --xhttp-skip-dns-check) XH_SKIP_DNS=1; shift ;;
       --xhttp-force) XH_FORCE=1; shift ;;
+      --speed-tune)
+        DO_SPEED_TUNE=1
+        if [[ -n "${2:-}" && "${2,,}" =~ ^(all|sysctl|nginx)$ ]]; then SPEED_TUNE_PART="${2,,}"; shift 2; else shift; fi ;;
       --dpi-check) DO_DPI_CHECK=1; shift ;;
       --audit) DO_AUDIT=1; shift ;;
       --stealth) DO_FINGERPRINT_ONLY=1; shift ;;
@@ -3917,7 +3926,12 @@ server {
 }
 EOF
   [[ "$phase" == "full" ]] || return 0
+  local up="gorecshit_xray_${d//[^A-Za-z0-9]/_}"
   cat <<EOF
+upstream ${up} {
+    server 127.0.0.1:${port};
+    keepalive 64;
+}
 server {
     listen 443 ssl${h2listen};
 EOF
@@ -3932,16 +3946,17 @@ EOF
     client_max_body_size 0;
     location /.well-known/acme-challenge/ { root ${XH_ACME_ROOT}; }
     location ${p} {
-        proxy_pass http://127.0.0.1:${port};
+        proxy_pass http://${up};
         proxy_http_version 1.1;
+        proxy_set_header Connection "";
         proxy_set_header Host \$host;
         proxy_set_header X-Real-IP \$remote_addr;
         proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto https;
         proxy_buffering off;
         proxy_request_buffering off;
-        proxy_read_timeout 3600s;
-        proxy_send_timeout 3600s;
+        proxy_read_timeout 300s;
+        proxy_send_timeout 300s;
     }
 EOF
   if [[ "$theme" == "none" ]]; then
@@ -5016,7 +5031,7 @@ interactive_menu() {
     printf '  %b8)%b 🛡️  Проверка на блокировку и палевность ноды\n' "${C_BOLD}" "${C_RESET}"
     printf '  %b9)%b 🕵️  Скрыть отпечатки сервера\n' "${C_BOLD}" "${C_RESET}"
     printf '  %b10)%b 🌐 Сайт-маскировка (поддомен + сертификат + сайт для REALITY на 127.0.0.1:9443, 12 шаблонов)\n' "${C_BOLD}" "${C_RESET}"
-    printf '  %b11)%b 🧭 Защита от обнаружения: SNI-соседи, новости сайта, «обычный сайт», xhttp/Hysteria2, тест 16 КБ, самопроверка, подписка, нагрузка, ловушка, канарейка, запасная нода\n' "${C_BOLD}" "${C_RESET}"
+    printf '  %b11)%b 🧭 Защита от обнаружения: SNI-соседи, новости сайта, «обычный сайт», xhttp/Hysteria2, тест 16 КБ, самопроверка, подписка, нагрузка, ловушка, канарейка, запасная нода, ускорение (BBR, nginx)\n' "${C_BOLD}" "${C_RESET}"
     printf '  %b12)%b ⚡ Тест скорости интернета на сервере\n' "${C_BOLD}" "${C_RESET}"
     printf '  %b13)%b 🚄 VLESS XHTTP через nginx + TLS (без CDN, как «🇹🇷 Turkey»)\n' "${C_BOLD}" "${C_RESET}"
     menu_sep
@@ -6024,24 +6039,8 @@ configure_sysctl() {
     QDISC="fq_codel"
   fi
 
-  local body="# Managed by ${SCRIPT_NAME} ${VERSION} — BBR + ${QDISC} + throughput buffers
-net.core.default_qdisc = ${QDISC}
-net.ipv4.tcp_congestion_control = bbr
-net.core.rmem_max = 67108864
-net.core.wmem_max = 67108864
-net.core.rmem_default = 1048576
-net.core.wmem_default = 1048576
-net.ipv4.tcp_rmem = 4096 131072 67108864
-net.ipv4.tcp_wmem = 4096 131072 67108864
-net.core.somaxconn = 4096
-net.core.netdev_max_backlog = 16384
-net.ipv4.tcp_fastopen = 3
-net.ipv4.tcp_mtu_probing = 1
-net.ipv4.tcp_slow_start_after_idle = 0
-net.ipv4.tcp_notsent_lowat = 16384
-fs.file-max = 2097152
-net.netfilter.nf_conntrack_max = 1048576
-"
+  _speed_sysctl_body "# Managed by ${SCRIPT_NAME} ${VERSION} — BBR + ${QDISC} + throughput buffers" "$QDISC" 1
+  local body="$SPEED_SYSCTL_BODY"
   write_content /etc/sysctl.d/99-zz-bbr.conf "$body"
 
   # Always liberal conntrack: UFW drops INVALID; without this, NAT/asymmetric TCP can kill live VPN flows
@@ -13245,6 +13244,641 @@ spare_import() {
   echo "Запуск: cd ${dst}/spare && bash bringup.sh www.<новый-домен> [IP панели]"
 }
 
+# ---------- v2.11.0: ускорение ноды (меню 11 → 21, --speed-tune) ----------
+# 1) sysctl: BBR + fq + буферы (/etc/sysctl.d/99-zz-bbr.conf, значения как в speed-tune.sh и configure_sysctl)
+# 2) nginx → Xray (xhttp): upstream keepalive 64, без буферизации, http/1.1, Connection "", таймауты 300s, http2
+# Xray и параметры xhttp (packet-up, GET, X-Data, xmux …) не трогаются. Панель Remnawave не трогается.
+SPEED_TUNE_BACKUP_ROOT="/var/lib/gorecshit"
+SPEED_NGINX_ETC="/etc/nginx"
+SPEED_SYSCTL_FILE="/etc/sysctl.d/99-zz-bbr.conf"
+SPEED_MODULES_FILE="/etc/modules-load.d/gorecshit-bbr.conf"
+SPEED_SYSCTL_BODY=""
+SPEED_SYSCTL_KEYS="net.core.default_qdisc net.ipv4.tcp_congestion_control net.core.rmem_max net.core.wmem_max net.core.rmem_default net.core.wmem_default net.ipv4.tcp_rmem net.ipv4.tcp_wmem net.core.somaxconn net.core.netdev_max_backlog net.ipv4.tcp_fastopen net.ipv4.tcp_mtu_probing net.ipv4.tcp_slow_start_after_idle net.ipv4.tcp_notsent_lowat fs.file-max net.netfilter.nf_conntrack_max"
+
+_speed_sysctl_body() {
+  # _speed_sysctl_body HEADER QDISC WITH_BBR(1|0) → SPEED_SYSCTL_BODY
+  local header="$1" qdisc="$2" bbr="${3:-1}"
+  SPEED_SYSCTL_BODY="${header}
+net.core.default_qdisc = ${qdisc}
+"
+  if [[ "$bbr" -eq 1 ]]; then
+    SPEED_SYSCTL_BODY+="net.ipv4.tcp_congestion_control = bbr
+"
+  fi
+  SPEED_SYSCTL_BODY+="net.core.rmem_max = 67108864
+net.core.wmem_max = 67108864
+net.core.rmem_default = 1048576
+net.core.wmem_default = 1048576
+net.ipv4.tcp_rmem = 4096 131072 67108864
+net.ipv4.tcp_wmem = 4096 131072 67108864
+net.core.somaxconn = 4096
+net.core.netdev_max_backlog = 16384
+net.ipv4.tcp_fastopen = 3
+net.ipv4.tcp_mtu_probing = 1
+net.ipv4.tcp_slow_start_after_idle = 0
+net.ipv4.tcp_notsent_lowat = 16384
+fs.file-max = 2097152
+net.netfilter.nf_conntrack_max = 1048576
+"
+}
+
+_tune_bbr_available() {
+  # rc 0 — bbr есть среди доступных; при apply пробуем modprobe tcp_bbr
+  local avail=""
+  if [[ "${DRY_RUN:-0}" -eq 0 ]]; then modprobe tcp_bbr >/dev/null 2>&1 || true; fi
+  avail="$(sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null || cat /proc/sys/net/ipv4/tcp_available_congestion_control 2>/dev/null || true)"
+  [[ " ${avail} " == *" bbr "* ]]
+}
+
+_tune_norm() { tr -s '[:space:]' ' ' <<<"${1:-}" | sed 's/^ //; s/ $//'; }
+
+tune_sysctl() {
+  step "sysctl: BBR + fq + буферы (${SPEED_SYSCTL_FILE})"
+  local qdisc="fq" bbr=1 ts bk k want got body line f conflict="" iface root
+  if modprobe sch_fq >/dev/null 2>&1 || [[ -d /sys/module/sch_fq ]] || grep -qw fq /proc/sys/net/core/default_qdisc 2>/dev/null; then
+    qdisc="fq"
+  elif [[ "${DRY_RUN:-0}" -eq 1 ]]; then
+    qdisc="fq"
+  else
+    qdisc="fq_codel"
+    warn "модуль sch_fq недоступен — ставлю default_qdisc=fq_codel"
+  fi
+  if _tune_bbr_available; then
+    ok "tcp_bbr доступен ($(sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null || echo '?'))"
+  else
+    bbr=0
+    warn "tcp_bbr недоступен в этом ядре — BBR не включаю (остальное применяю). Проверьте: sysctl net.ipv4.tcp_available_congestion_control"
+  fi
+  ts="$(date +%Y%m%d-%H%M%S)"
+  bk="${SPEED_TUNE_BACKUP_ROOT}/speed-tune-${ts}"
+  _speed_sysctl_body "# Managed by ${SCRIPT_NAME} ${VERSION} — speed-tune: BBR + ${qdisc} + throughput buffers" "$qdisc" "$bbr"
+  body="$SPEED_SYSCTL_BODY"
+  if [[ "${DRY_RUN:-0}" -eq 1 ]]; then
+    printf '%b[DRY]%b бэкап %s и текущих значений → %s/\n' "${C_YEL}" "${C_RESET}" "$SPEED_SYSCTL_FILE" "$bk"
+    printf '%b[DRY]%b write %s:\n' "${C_YEL}" "${C_RESET}" "$SPEED_SYSCTL_FILE"
+    sed 's/^/      /' <<<"$body"
+    [[ "$bbr" -eq 1 ]] && printf '%b[DRY]%b write %s (tcp_bbr) + modprobe tcp_bbr\n' "${C_YEL}" "${C_RESET}" "$SPEED_MODULES_FILE"
+    printf '%b[DRY]%b sysctl --system, затем вывод фактических значений (sysctl -n)\n' "${C_YEL}" "${C_RESET}"
+    return 0
+  fi
+  local same=0
+  if [[ -f "$SPEED_SYSCTL_FILE" && "$(cat "$SPEED_SYSCTL_FILE" 2>/dev/null)" == "${body%$'\n'}" ]]; then
+    if [[ "$bbr" -eq 0 ]] || grep -qx 'tcp_bbr' "$SPEED_MODULES_FILE" 2>/dev/null; then same=1; fi
+  fi
+  if [[ "$same" -eq 1 ]]; then
+    ok "${SPEED_SYSCTL_FILE} уже содержит нужные значения — файл не меняю (повторно применяю и проверяю)"
+  else
+  mkdir -p "$bk"
+  chmod 700 "$bk" 2>/dev/null || true
+  [[ -e "$SPEED_SYSCTL_FILE" ]] && cp -a "$SPEED_SYSCTL_FILE" "$bk/"
+  [[ -e "$SPEED_MODULES_FILE" ]] && cp -a "$SPEED_MODULES_FILE" "$bk/"
+  : >"$bk/sysctl.before"
+  for k in $SPEED_SYSCTL_KEYS; do
+    printf '%s = %s\n' "$k" "$(sysctl -n "$k" 2>/dev/null || echo '<нет>')" >>"$bk/sysctl.before"
+  done
+  ok "Бэкап: ${bk}/ (прежние значения: sysctl.before${SPEED_SYSCTL_FILE:+, файл ${SPEED_SYSCTL_FILE##*/} если был})"
+  backup_file "$SPEED_SYSCTL_FILE"
+  backup_file "$SPEED_MODULES_FILE"
+  local existed_sysctl=0 existed_mod=0
+  [[ -e "$SPEED_SYSCTL_FILE" ]] && existed_sysctl=1
+  [[ -e "$SPEED_MODULES_FILE" ]] && existed_mod=1
+  write_content "$SPEED_SYSCTL_FILE" "$body"
+  chmod 644 "$SPEED_SYSCTL_FILE" 2>/dev/null || true
+  if [[ "$bbr" -eq 1 ]]; then
+    write_content "$SPEED_MODULES_FILE" "# Managed by ${SCRIPT_NAME} ${VERSION} — BBR после перезагрузки
+tcp_bbr
+"
+    chmod 644 "$SPEED_MODULES_FILE" 2>/dev/null || true
+  elif [[ -e "$SPEED_MODULES_FILE" ]] && grep -q "Managed by ${SCRIPT_NAME}" "$SPEED_MODULES_FILE" 2>/dev/null; then
+    rm -f "$SPEED_MODULES_FILE"
+  fi
+  local rb=""
+  [[ "$existed_sysctl" -eq 0 ]] && rb+="rm -f $(printf '%q' "$SPEED_SYSCTL_FILE")"$'\n'
+  [[ "$existed_mod" -eq 0 && "$bbr" -eq 1 ]] && rb+="rm -f $(printf '%q' "$SPEED_MODULES_FILE")"$'\n'
+  [[ -n "$rb" ]] && _rb_append_block "gorecshit-speed-sysctl" "${rb}sysctl --system >/dev/null 2>&1 || true"
+  fi
+  sysctl --system >/dev/null 2>&1 || true
+  sysctl -p "$SPEED_SYSCTL_FILE" >/dev/null 2>&1 || true
+  # tc: только одиночный root-qdisc (pfifo_fast/fq_codel); mq на многоочередных NIC не трогаем — не режем скорость
+  if [[ "$qdisc" == "fq" ]]; then
+    iface="$(ip -o route show default 2>/dev/null | awk '{print $5; exit}' || true)"
+    if [[ -n "$iface" ]] && command -v tc >/dev/null 2>&1; then
+      root="$(tc qdisc show dev "$iface" 2>/dev/null | awk 'NR==1 {print $2}' || true)"
+      case "$root" in
+        pfifo_fast|fq_codel|pfifo) tc qdisc replace dev "$iface" root fq 2>/dev/null && ok "tc: ${iface} root ${root} → fq" || warn "tc qdisc replace ${iface} не удался (не критично)" ;;
+        fq) log "tc: ${iface} уже root fq" ;;
+        *) log "tc: ${iface} root=${root:-?} — не меняю (fq станет qdisc по умолчанию для новых очередей / после перезагрузки)" ;;
+      esac
+    fi
+  fi
+  echo
+  echo "Применено (sysctl -n), ожидалось из ${SPEED_SYSCTL_FILE}:"
+  local bad=0
+  while IFS= read -r line; do
+    [[ "$line" == *=* && "$line" != \#* ]] || continue
+    k="${line%%=*}"; k="$(_tune_norm "$k")"
+    want="$(_tune_norm "${line#*=}")"
+    got="$(_tune_norm "$(sysctl -n "$k" 2>/dev/null || true)")"
+    if [[ -z "$got" ]]; then
+      printf '  %-44s %s\n' "$k" "— (ключа нет в этом ядре/модуле)"
+    elif [[ "$got" == "$want" ]]; then
+      printf '  %-44s %s\n' "$k" "$got"
+    else
+      printf '  %-44s %s  (ожидалось %s)\n' "$k" "$got" "$want"; bad=1
+    fi
+  done <<<"$body"
+  if [[ "$bbr" -eq 0 ]]; then
+    printf '  %-44s %s\n' "net.ipv4.tcp_congestion_control" "$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo '?') (bbr недоступен)"
+  fi
+  if [[ "$bad" -eq 1 ]]; then
+    for f in /etc/sysctl.conf /etc/sysctl.d/*.conf /usr/lib/sysctl.d/*.conf /run/sysctl.d/*.conf; do
+      [[ -f "$f" && "$f" != "$SPEED_SYSCTL_FILE" ]] || continue
+      for k in net.core.default_qdisc net.ipv4.tcp_congestion_control net.core.rmem_max net.core.wmem_max net.ipv4.tcp_rmem net.ipv4.tcp_wmem net.ipv4.tcp_fastopen net.ipv4.tcp_mtu_probing; do
+        if grep -qE "^[[:space:]]*${k//./\\.}[[:space:]]*=" "$f" 2>/dev/null; then conflict+=" ${f}(${k##*.})"; fi
+      done
+    done
+    warn "часть значений не совпала с файлом.${conflict:+ Те же ключи задают:${conflict}.} Файлы 99-zz-* и /etc/sysctl.conf применяются последними — проверьте порядок."
+  else
+    ok "sysctl применён и сохранится после перезагрузки (${SPEED_SYSCTL_FILE})"
+  fi
+  return 0
+}
+
+_tune_nginx_py() {
+  # _tune_nginx_py DEST — python-разборщик nginx.conf (см. комментарии в файле)
+  cat >"$1" <<'GS_TUNE_PY'
+#!/usr/bin/env python3
+# gorecshit speed-tune: tweak nginx locations that proxy to local Xray (xhttp).
+# usage: nginx_tune.py STAGEDIR MODERN(0|1) PORTS(comma) FILE...
+# Writes STAGEDIR/manifest.tsv ("REALPATH<TAB>STAGEFILE" per changed file); notes on stdout.
+# exit: 0 ok (matches found, maybe no changes), 11 no matching location, 2 parse error
+import os, re, sys
+
+KEEPALIVE = "64"
+WANT = [  # (directive, args-normalized, text)
+    ("proxy_http_version", ["1.1"], "proxy_http_version 1.1;"),
+    ("proxy_buffering", ["off"], "proxy_buffering off;"),
+    ("proxy_request_buffering", ["off"], "proxy_request_buffering off;"),
+    ("proxy_read_timeout", ["300s"], "proxy_read_timeout 300s;"),
+    ("proxy_send_timeout", ["300s"], "proxy_send_timeout 300s;"),
+]
+CONN_TEXT = 'proxy_set_header Connection "";'
+
+
+class Node:
+    __slots__ = ("words", "start", "end", "kids", "bstart", "bend", "parent", "isblock")
+
+    def __init__(self):
+        self.words = []; self.kids = []; self.parent = None
+        self.start = self.end = self.bstart = self.bend = -1
+        self.isblock = False
+
+    @property
+    def name(self):
+        return self.words[0][0] if self.words else ""
+
+    @property
+    def args(self):
+        return [unq(w[0]) for w in self.words[1:]]
+
+
+def unq(s):
+    if len(s) >= 2 and s[0] == s[-1] and s[0] in "\"'":
+        return s[1:-1]
+    return s
+
+
+def tokenize(t):
+    i, n, out = 0, len(t), []
+    while i < n:
+        c = t[i]
+        if c in " \t\r\n":
+            i += 1
+        elif c == "#":
+            while i < n and t[i] != "\n":
+                i += 1
+        elif c in ";{}":
+            out.append((c, i, i + 1)); i += 1
+        else:
+            s = i
+            while i < n:
+                c = t[i]
+                if c in "\"'":
+                    q = c; i += 1
+                    while i < n and t[i] != q:
+                        i += 2 if t[i] == "\\" else 1
+                    i += 1
+                elif c == "$" and i + 1 < n and t[i + 1] == "{":
+                    while i < n and t[i] != "}":
+                        i += 1
+                    i += 1
+                elif c in " \t\r\n;{}" or c == "#" and i == s:
+                    break
+                elif c == "\\":
+                    i += 2
+                else:
+                    i += 1
+            out.append(("w", s, i))
+    return out
+
+
+def parse(text):
+    toks = tokenize(text)
+    root = Node(); root.isblock = True
+    stack = [root]; cur = None
+    for kind, s, e in toks:
+        if kind == "w":
+            if cur is None:
+                cur = Node(); cur.start = s; cur.parent = stack[-1]
+            cur.words.append((text[s:e], s, e))
+        elif kind == ";":
+            if cur is None:
+                continue
+            cur.end = e; stack[-1].kids.append(cur); cur = None
+        elif kind == "{":
+            if cur is None:
+                cur = Node(); cur.start = s; cur.parent = stack[-1]
+            cur.isblock = True; cur.bstart = e
+            stack[-1].kids.append(cur); stack.append(cur); cur = None
+        else:  # }
+            if len(stack) < 2:
+                raise ValueError("лишняя }")
+            b = stack.pop(); b.bend = s; b.end = e
+    if len(stack) != 1 or cur is not None:
+        raise ValueError("несбалансированные скобки или оборванная директива")
+    return root
+
+
+def walk(n):
+    for k in n.kids:
+        yield k
+        if k.isblock:
+            yield from walk(k)
+
+
+def line_start(text, pos):
+    j = text.rfind("\n", 0, pos) + 1
+    return j if text[j:pos].strip() == "" else None
+
+
+def indent_of(text, pos):
+    j = text.rfind("\n", 0, pos) + 1
+    m = re.match(r"[ \t]*", text[j:pos])
+    return m.group(0) if m else ""
+
+
+def del_span(text, n):
+    """span to delete a whole directive (incl. its own line when alone on it)"""
+    s, e = n.start, n.end
+    ls = line_start(text, s)
+    if ls is not None:
+        k = e
+        while k < len(text) and text[k] in " \t\r":
+            k += 1
+        if k >= len(text) or text[k] == "\n":
+            return ls, min(k + 1, len(text))
+    return s, e
+
+
+def main():
+    stage, modern, ports, files = sys.argv[1], sys.argv[2] == "1", sys.argv[3].split(","), sys.argv[4:]
+    ports = [p for p in ports if p]
+    os.makedirs(stage, exist_ok=True)
+    texts, trees = {}, {}
+    for f in files:
+        try:
+            texts[f] = open(f, encoding="utf-8", errors="surrogateescape").read()
+            trees[f] = parse(texts[f])
+        except Exception as ex:  # noqa
+            print("ERROR: %s: не разобрать (%s) — файл пропущен" % (f, ex)); continue
+    files = [f for f in files if f in trees]
+    # global upstreams
+    ups = {}  # name -> (file, node, [servers])
+    for f in files:
+        for n in walk(trees[f]):
+            if n.name == "upstream" and n.isblock and len(n.args) == 1:
+                srv = [k.args[0] for k in n.kids if k.name == "server" and k.args]
+                ups[n.args[0]] = (f, n, srv)
+    names = set(ups)
+    edits = {f: [] for f in files}
+    notes = []
+    created = {}  # (file, port) -> name
+    uptouched = set()
+    found = 0
+    srv_http2 = set()
+
+    def up_match(name, port):
+        u = ups.get(name)
+        return bool(u) and len(u[2]) == 1 and u[2][0] == "127.0.0.1:" + port
+
+    def fix_keepalive(f, un):
+        uf, un_node, _ = ups[un]
+        if (uf, un) in uptouched:
+            return
+        uptouched.add((uf, un))
+        t = texts[uf]
+        ka = [k for k in un_node.kids if k.name == "keepalive"]
+        if len(ka) == 1 and ka[0].args == [KEEPALIVE]:
+            return
+        if ka:
+            first = ka[0]
+            w = first.words[1]
+            edits[uf].append((w[1], w[2], KEEPALIVE))
+            for x in ka[1:]:
+                edits[uf].append(del_span(t, x) + ("",))
+        else:
+            last = un_node.kids[-1]
+            ind = indent_of(t, last.start) or (indent_of(t, un_node.start) + "    ")
+            edits[uf].append((last.end, last.end, "\n%skeepalive %s;" % (ind, KEEPALIVE)))
+        notes.append("upstream %s (%s): keepalive %s" % (un, os.path.basename(uf), KEEPALIVE))
+
+    for f in files:
+        t = texts[f]
+        for loc in [n for n in walk(trees[f]) if n.name == "location" and n.isblock]:
+            pp = [k for k in loc.kids if k.name == "proxy_pass" and len(k.words) == 2]
+            if len(pp) != 1:
+                continue
+            target = unq(pp[0].words[1][0])
+            m = re.match(r"^http://127\.0\.0\.1:(\d+)(/.*)?$", target)
+            mu = re.match(r"^http://([A-Za-z0-9_.-]+)(/.*)?$", target)
+            port = None; upname = None
+            if m and m.group(1) in ports:
+                port = m.group(1)
+            elif mu and not m:
+                for p in ports:
+                    if up_match(mu.group(1), p):
+                        port, upname = p, mu.group(1)
+                        break
+            if port is None:
+                continue
+            found += 1
+            where = "%s: location %s" % (os.path.basename(f), " ".join(loc.args))
+            if any(k.name == "proxy_set_header" and k.args and k.args[0].lower() == "upgrade" for k in loc.kids):
+                notes.append("SKIP %s — есть proxy_set_header Upgrade (WebSocket), Connection \"\" его сломает" % where)
+                continue
+            ind = indent_of(t, pp[0].start)
+            # --- upstream
+            if upname is None:
+                srv = loc.parent
+                while srv is not None and srv.name != "server":
+                    srv = srv.parent
+                upname = None
+                for (cf, cp), cn in created.items():
+                    if cf == f and cp == port:
+                        upname = cn
+                if upname is None:
+                    for nm, (uf, _, _) in ups.items():
+                        if uf == f and up_match(nm, port):
+                            upname = nm; break
+                if upname is None:
+                    base = "gorecshit_xray" if port == "10000" else "gorecshit_xray_" + port
+                    nm, i = base, 1
+                    while nm in names:
+                        i += 1; nm = "%s_%d" % (base, i)
+                    upname = nm; names.add(nm); created[(f, port)] = nm
+                    anchor = srv if srv is not None else loc
+                    ls = line_start(t, anchor.start)
+                    pos = anchor.start if ls is None else ls
+                    sind = indent_of(t, anchor.start)
+                    blk = "%supstream %s {\n%s    server 127.0.0.1:%s;\n%s    keepalive %s;\n%s}\n\n" % (
+                        sind, nm, sind, port, sind, KEEPALIVE, sind)
+                    if ls is None:
+                        blk = "upstream %s { server 127.0.0.1:%s; keepalive %s; }\n" % (nm, port, KEEPALIVE)
+                    edits[f].append((pos, pos, blk))
+                    notes.append("%s: создан upstream %s → 127.0.0.1:%s (keepalive %s)" % (os.path.basename(f), nm, port, KEEPALIVE))
+                suffix = (m.group(2) or "") if m else ""
+                w = pp[0].words[1]
+                edits[f].append((w[1], w[2], "http://%s%s" % (upname, suffix)))
+                notes.append("%s: proxy_pass → http://%s%s" % (where, upname, suffix))
+            else:
+                fix_keepalive(f, upname)
+            # --- directives in location
+            adds = []
+            for name, want, text in WANT:
+                cur = [k for k in loc.kids if k.name == name]
+                if len(cur) == 1 and cur[0].args == want:
+                    continue
+                if cur:
+                    w = cur[0].words[1]
+                    edits[f].append((w[1], cur[0].end - 1, want[0]))
+                    for x in cur[1:]:
+                        edits[f].append(del_span(t, x) + ("",))
+                else:
+                    adds.append(text)
+                notes.append("%s: %s" % (where, text))
+            cur = [k for k in loc.kids if k.name == "proxy_set_header" and k.args and k.args[0].lower() == "connection"]
+            if not (len(cur) == 1 and cur[0].args == ["Connection", ""]):
+                if cur:
+                    c0 = cur[0]
+                    edits[f].append((c0.start, c0.end, CONN_TEXT))
+                    for x in cur[1:]:
+                        edits[f].append(del_span(t, x) + ("",))
+                else:
+                    adds.append(CONN_TEXT)
+                notes.append("%s: %s" % (where, CONN_TEXT))
+            if adds:
+                pos = pp[0].end
+                edits[f].append((pos, pos, "".join("\n%s%s" % (ind, a) for a in adds)))
+            # --- http2 on the 443 ssl listeners of the enclosing server
+            srv = loc.parent
+            while srv is not None and srv.name != "server":
+                srv = srv.parent
+            if srv is not None and id(srv) not in srv_http2:
+                srv_http2.add(id(srv))
+                ls_ = [k for k in srv.kids if k.name == "listen" and k.args
+                       and re.search(r"(^|:)443$", k.args[0]) and "ssl" in k.args and "quic" not in k.args]
+                has_on = any(k.name == "http2" and k.args and k.args[0] == "on" for k in srv.kids)
+                if ls_ and not has_on and not any("http2" in k.args for k in ls_):
+                    if modern:
+                        last = ls_[-1]
+                        edits[f].append((last.end, last.end, "\n%shttp2 on;" % indent_of(t, last.start)))
+                        notes.append("%s: http2 on;" % where)
+                    else:
+                        for k in ls_:
+                            edits[f].append((k.end - 1, k.end - 1, " http2"))
+                        notes.append("%s: listen 443 ssl http2" % where)
+    if not found:
+        print("NONE")
+        return 11
+    man = open(os.path.join(stage, "manifest.tsv"), "w")
+    for i, f in enumerate(files):
+        es = sorted(edits[f], key=lambda x: (x[0], x[1]), reverse=True)
+        if not es:
+            continue
+        t = texts[f]
+        prev = None
+        for s, e, r in es:
+            if prev is not None and e > prev:
+                print("ERROR: %s: пересекающиеся правки — файл пропущен" % f); t = None; break
+            t = t[:s] + r + t[e:]
+            prev = s
+        if t is None or t == texts[f]:
+            continue
+        try:
+            parse(t)
+        except Exception as ex:  # noqa
+            print("ERROR: %s: результат не разбирается (%s) — файл пропущен" % (f, ex)); continue
+        sf = os.path.join(stage, "f%d" % i)
+        open(sf, "w", encoding="utf-8", errors="surrogateescape").write(t)
+        man.write("%s\t%s\n" % (f, sf))
+    man.close()
+    for n_ in notes:
+        print("NOTE: " + n_)
+    print("FOUND: %d" % found)
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Exception as ex:  # noqa
+        print("ERROR: %s" % ex)
+        sys.exit(2)
+GS_TUNE_PY
+}
+
+tune_nginx() {
+  step "nginx → Xray (xhttp): ускорение проксирования"
+  local etc="$SPEED_NGINX_ETC" f real stage py out rc=0 tports="" modern=0 p st
+  local -a cands=() files=() chg_real=() chg_stage=() chg_bak=()
+  if ! command -v nginx >/dev/null 2>&1; then log "nginx не установлен — часть nginx пропущена"; return 0; fi
+  if ! command -v python3 >/dev/null 2>&1; then warn "нужен python3 для разбора конфигов nginx — часть nginx пропущена"; return 0; fi
+  [[ -d "$etc" ]] || { log "${etc} не найден — часть nginx пропущена"; return 0; }
+  tports="10000"
+  [[ -n "${XH_PORT_SET:-}" ]] && tports="${XH_PORT}"
+  for st in "$XH_STATE_DIR"/xhttp-*.env; do
+    [[ -f "$st" ]] || continue
+    p="$(_xh_state_get "$st" XH_PORT)"
+    [[ "$p" =~ ^[0-9]+$ && ",${tports}," != *",${p},"* ]] && tports+=",${p}"
+  done
+  cands=("$etc/nginx.conf" "$etc"/conf.d/*.conf "$etc"/sites-enabled/*)
+  for f in "${cands[@]}"; do
+    [[ -e "$f" ]] || continue
+    real="$(readlink -f "$f" 2>/dev/null || printf '%s' "$f")"
+    [[ -f "$real" ]] || continue
+    case " ${files[*]-} " in *" ${real} "*) continue ;; esac
+    files+=("$real")
+  done
+  [[ ${#files[@]} -gt 0 ]] || { log "конфигов nginx не найдено — пропускаю"; return 0; }
+  _site_nginx_ge_1251 && modern=1
+  stage="$(mktemp -d /var/tmp/gorecshit-tune.XXXXXX 2>/dev/null || mktemp -d)"
+  py="${stage}/nginx_tune.py"
+  out="${stage}/out.txt"
+  _tune_nginx_py "$py"
+  python3 "$py" "${stage}/st" "$modern" "$tports" "${files[@]}" >"$out" 2>&1 || rc=$?
+  if [[ "$rc" -eq 11 ]]; then
+    log "location с proxy_pass на 127.0.0.1:${tports//,/ или :} не найден (conf.d, sites-enabled, nginx.conf) — часть nginx пропущена"
+    rm -rf -- "$stage"; return 0
+  elif [[ "$rc" -ne 0 ]]; then
+    warn "разбор конфигов nginx не удался (код ${rc}): $(head -c 300 "$out" | tr '\n' ' ') — nginx не трогаю"
+    rm -rf -- "$stage"; return 0
+  fi
+  local line
+  while IFS= read -r line; do
+    case "$line" in
+      ERROR:*|"NOTE: SKIP"*) warn "${line#NOTE: }" ;;
+      NOTE:*) log "${line#NOTE: }" ;;
+    esac
+  done <"$out"
+  if [[ ! -s "${stage}/st/manifest.tsv" ]]; then
+    ok "nginx уже настроен (upstream keepalive, буферы, таймауты, http2) — ничего не меняю"
+    rm -rf -- "$stage"; return 0
+  fi
+  while IFS=$'\t' read -r real f; do
+    [[ -n "$real" ]] || continue
+    chg_real+=("$real"); chg_stage+=("$f")
+  done <"${stage}/st/manifest.tsv"
+  if [[ "${DRY_RUN:-0}" -eq 1 ]]; then
+    local i
+    for i in "${!chg_real[@]}"; do
+      printf '%b[DRY]%b %s будет изменён (бэкап → %s/), diff:\n' "${C_YEL}" "${C_RESET}" "${chg_real[$i]}" "$XH_BACKUP_DIR"
+      diff -u "${chg_real[$i]}" "${chg_stage[$i]}" | tail -n +3 | sed 's/^/      /' || true
+    done
+    printf '%b[DRY]%b nginx -t → reload; при ошибке откат из бэкапа\n' "${C_YEL}" "${C_RESET}"
+    rm -rf -- "$stage"; return 0
+  fi
+  if ! nginx -t >/dev/null 2>&1; then
+    warn "nginx -t не проходит ещё ДО правок — nginx не трогаю. Исправьте конфиг: nginx -t"
+    nginx -t 2>&1 | tail -5 >&2 || true
+    rm -rf -- "$stage"; return 0
+  fi
+  local i tmp bak
+  for i in "${!chg_real[@]}"; do
+    real="${chg_real[$i]}"
+    bak="$(_xh_backup_conf "$real" "$(basename "$real" .conf)")"
+    chg_bak+=("$bak")
+    backup_file "$real"
+    tmp="$(dirname "$real")/.${real##*/}.tune.$$"
+    cp -p "$real" "$tmp"
+    cat "${chg_stage[$i]}" >"$tmp"
+    mv -f "$tmp" "$real"
+  done
+  if ! nginx -t >/dev/null 2>&1; then
+    err "nginx -t не прошёл после правок — возвращаю прежние конфиги:"
+    nginx -t 2>&1 | tail -6 >&2 || true
+    for i in "${!chg_real[@]}"; do cp -a "${chg_bak[$i]}" "${chg_real[$i]}"; done
+    if nginx -t >/dev/null 2>&1; then ok "откат выполнен, nginx -t OK"; else err "после отката nginx -t всё ещё не проходит — проверьте вручную"; fi
+    rm -rf -- "$stage"; return 1
+  fi
+  if ! _xh_nginx_reload; then
+    err "nginx не перезагрузился — возвращаю прежние конфиги (journalctl -u nginx)"
+    for i in "${!chg_real[@]}"; do cp -a "${chg_bak[$i]}" "${chg_real[$i]}"; done
+    if nginx -t >/dev/null 2>&1; then _xh_nginx_reload >/dev/null 2>&1 || true; fi
+    rm -rf -- "$stage"; return 1
+  fi
+  for i in "${!chg_real[@]}"; do ok "nginx: ${chg_real[$i]} обновлён (бэкап ${chg_bak[$i]:-—})"; done
+  _rb_append_block "gorecshit-speed-nginx" 'nginx -t >/dev/null 2>&1 && systemctl reload nginx 2>/dev/null || true'
+  rm -rf -- "$stage"
+  return 0
+}
+
+run_speed_tune() {
+  local part="${SPEED_TUNE_PART:-all}" ans="" rc=0
+  step "Ускорение ноды (--speed-tune): ${part}"
+  echo "Что делается: sysctl (BBR + fq + буферы 64 МБ, переживает перезагрузку) и nginx → Xray для xhttp"
+  echo "(upstream keepalive 64, без буферизации, HTTP/1.1, Connection \"\", таймауты 300s, http2). Xray и параметры xhttp не меняются."
+  if [[ "${DRY_RUN:-0}" -eq 0 ]]; then
+    if [[ "$(id -u)" -ne 0 ]]; then err "Нужен root: sudo gorecshit --speed-tune"; return 1; fi
+    if [[ "${CLI_ASSUME_YES:-0}" -eq 0 ]]; then
+      if _tty_usable; then
+        prompt_user "Применить? Бэкапы в ${SPEED_TUNE_BACKUP_ROOT}/ [y/N] " ans
+        [[ "$ans" =~ ^[YyДд]$ ]] || { warn "Отменено"; return 1; }
+      else
+        err "Нет терминала для вопроса: запустите в TTY, добавьте --yes или --dry-run"
+        return 1
+      fi
+    fi
+    preflight
+    write_rollback_script
+  fi
+  if [[ "$part" == all || "$part" == sysctl ]]; then tune_sysctl || rc=1; fi
+  if [[ "$part" == all || "$part" == nginx ]]; then tune_nginx || rc=1; fi
+  if [[ "$rc" -eq 0 ]]; then
+    [[ "${DRY_RUN:-0}" -eq 1 ]] || ok "Готово. Откат запуска: $(rollback_hint_cmd)  (бэкапы sysctl: ${SPEED_TUNE_BACKUP_ROOT}/speed-tune-*, nginx: ${XH_BACKUP_DIR}/)"
+  fi
+  return "$rc"
+}
+
+speed_tune_menu() {
+  local a="" old="${DRY_RUN:-0}" rc=0
+  echo
+  echo "  1) 📋 Показать план (ничего не меняет, --speed-tune --dry-run)"
+  echo "  2) 🚀 Применить всё: sysctl + nginx"
+  echo "  3) ⚙️  Только sysctl (BBR, fq, буферы)"
+  echo "  4) 🌐 Только nginx для xhttp"
+  echo "  0) ← Назад"
+  prompt_user 'Пункт [0-4]: ' a
+  case "$a" in
+    1) DRY_RUN=1; SPEED_TUNE_PART=all; run_speed_tune || rc=1; DRY_RUN="$old" ;;
+    2) SPEED_TUNE_PART=all; run_speed_tune || rc=1 ;;
+    3) SPEED_TUNE_PART=sysctl; run_speed_tune || rc=1 ;;
+    4) SPEED_TUNE_PART=nginx; run_speed_tune || rc=1 ;;
+    *) return 0 ;;
+  esac
+  SPEED_TUNE_PART=all
+  return "$rc"
+}
+
 # ---------- v2.9.0: меню 11 ----------
 
 anti_detect_menu() {
@@ -13272,8 +13906,9 @@ anti_detect_menu() {
     echo "  18) 🐤 Канарейка (ставить на РФ-VPS): добавить ноду / включить / выключить / проверить"
     echo "  19) 🧳 Запасной комплект для замены ноды (--spare-export)"
     echo "  20) 🎲 Идеи домена + уникальная тема/сид для новой ноды (--suggest-domains)"
+    echo "  21) 🚀 Ускорение ноды: BBR/sysctl + nginx для xhttp (--speed-tune, есть план без изменений)"
     echo "  0) ← Назад"
-    prompt_user 'Пункт [0-20]: ' c
+    prompt_user 'Пункт [0-21]: ' c
     case "$c" in
       1) run_find_sni || true ;;
       2) site_refresh_content || true ;;
@@ -13304,6 +13939,7 @@ anti_detect_menu() {
           esac ;;
       19) spare_export "" || true ;;
       20) suggest_unique_site || true ;;
+      21) speed_tune_menu || true ;;
       0|q|Q|"") return 0 ;;
       *) warn "Неизвестный пункт: $c" ;;
     esac
@@ -13369,6 +14005,8 @@ main() {
   if [[ "$DO_XHTTP_NGINX" -eq 1 ]]; then run_xhttp_nginx_only || exit 1; exit 0; fi
   if [[ "$DO_XHTTP_SITE" -eq 1 ]]; then xhttp_site_switch || exit 1; exit 0; fi
   if [[ "$DO_XHTTP_JSON" -eq 1 ]]; then xhttp_show_json || exit 1; exit 0; fi
+  # v2.11.0 ускорение ноды (sysctl + nginx → Xray)
+  if [[ "$DO_SPEED_TUNE" -eq 1 ]]; then run_speed_tune || exit 1; exit 0; fi
 
   # v2.9.0 one-shot инструменты (до миграций: ничего лишнего на живой ноде не запускают)
   if [[ "$DO_FIND_SNI" -eq 1 ]]; then run_find_sni; exit $?; fi
