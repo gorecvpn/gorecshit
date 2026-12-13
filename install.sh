@@ -8,7 +8,7 @@
 # Does NOT restart Docker while remnanode/xray is live. Does NOT deploy itself.
 set -Eeuo pipefail
 
-VERSION="2.10.5"
+VERSION="2.11.0"
 SCRIPT_NAME="gorecshit"
 BACKUP_ROOT="/root/hardening-backups"
 # scanner-block ipset: one definition for the refresh script, ufw drop-in and repair (v2.8.1)
@@ -92,6 +92,13 @@ SITE_REGEN=0             # --site-regen: new random theme+seed on re-run
 SITE_PREV_THEME=""; SITE_BRAND=""; SITE_CITY=""
 SITE_ROOT=""
 SITE_PORT_SET=""; SITE_LISTEN_SET=""; SITE_PP_SET=""
+SITE_REALITY_PORT=443    # --reality-port: public port of the REALITY inbound (Xray, clients connect here)
+SITE_REALITY_PORT_SET=""
+SITE_UFW_REALITY=""      # port opened in UFW by the site module for REALITY (comment gorecshit-reality)
+SITE_CA="auto"           # --site-ca: auto|letsencrypt|zerossl
+SITE_CERT_CA=""          # CA of the installed site cert (letsencrypt|zerossl), saved in site.env
+SITE_ACME_HOME="/var/lib/gorecshit/acme"   # pinned acme.sh for the ZeroSSL fallback
+SITE_STRICT_FAIL=0       # final TLS 1.3 / HTTP/2 self-check failed
 SITE_NET_HOST=2
 SITE_DEFAULT80=1
 SITE_GEN_THEME=""
@@ -144,6 +151,8 @@ XH_SITE_SWITCH=""         # значение --xhttp-site
 XH_SEED=""
 XH_SKIP_DNS=0             # --xhttp-skip-dns-check
 XH_FORCE=0                # --xhttp-force: перезаписать сайт-маскировку REALITY без [y/N]
+DO_SPEED_TUNE=0           # --speed-tune [all|sysctl|nginx]: BBR/буферы + nginx→Xray (меню 11 → 21)
+SPEED_TUNE_PART="all"
 XH_TAKEOVER_SITE=0        # домен занят gorecshit-site.conf, пользователь подтвердил перезапись
 XH_TAKEOVER_CONF_BAK=""
 XH_TAKEOVER_STATE_BAK=""
@@ -316,6 +325,7 @@ Usage:
   install.sh --audit                 # RU reachability + detectability self-audit (read-only)
   install.sh --speedtest [quick|full]  # server internet speed (download/upload/ping)
   install.sh --xhttp-nginx [--xhttp-domain D]  # VLESS XHTTP via nginx+TLS (no CDN) + panel JSON
+  install.sh --speed-tune [all|sysctl|nginx]   # node speed-up: BBR/fq/buffers + nginx→Xray (xhttp); add --dry-run for a plan
   install.sh --stealth               # hide server fingerprints (banners/MOTD/ICMP FP/…)
   install.sh --site-domain D [--site-email E]   # node subdomain + Let's Encrypt + decoy website
 
@@ -361,6 +371,10 @@ Options:
   --site-mode M              auto|selfsteal|public (auto: remnanode on host or 443 busy → selfsteal;
                              public only without remnanode; public on a node needs confirmation/--yes)
   --site-port N              Local TLS port for REALITY target (default 9443)
+  --reality-port N           Public port of the REALITY inbound in the panel (Xray; default 443,
+                             or the value saved in site.env). Menu 10 asks for it interactively
+  --site-ca C                Menu 10 certificate: auto (default: Let's Encrypt, on rate limit / CA
+                             down -> ZeroSSL via pinned acme.sh) | letsencrypt (no fallback) | zerossl
   --site-listen IP           Local listen address (default 127.0.0.1; docker0 IP if remnanode not host-net)
   --site-proxy-protocol      nginx expects PROXY protocol on the local port (set xver=1 in panel)
   --site-close-80            Close 80/tcp after issuing; certbot opens it briefly on renewal
@@ -438,6 +452,9 @@ VLESS XHTTP via nginx + TLS (v2.10.0, direct, no CDN; menu 13):
   --xhttp-site [T]           Later: switch only the site on / (none|random|template); asks if omitted
   --xhttp-json               Print the panel JSON again (saved in /var/lib/gorecshit/xhttp-D-*.json)
   --xhttp-skip-dns-check     Skip the A-record check
+  --speed-tune [PART]        BBR+fq+buffers (/etc/sysctl.d/99-zz-bbr.conf) and nginx→Xray tuning for xhttp
+                             (upstream keepalive 64, no buffering, Connection "", 300s timeouts, http2).
+                             PART = all (default) | sysctl | nginx. Backups: /var/lib/gorecshit/. Use --dry-run for a plan.
   --xhttp-force              Overwrite the REALITY decoy site on this domain after a warning
                              (same consent as --yes). If Xray/REALITY holds 443, still refused.
   --stealth                  Hide server fingerprints (SSH banner/MOTD/TTL/ICMP FP; ask before risky)
@@ -789,6 +806,11 @@ parse_args() {
       --site-regen) SITE_REGEN=1; shift ;;
       --site-mode) SITE_MODE="${2:-auto}"; shift 2 ;;
       --site-port) SITE_PORT="${2:-}"; SITE_PORT_SET=1; shift 2 ;;
+      --reality-port) SITE_REALITY_PORT="${2:-}"; SITE_REALITY_PORT_SET=1; shift 2 ;;
+      --site-ca)
+        SITE_CA="${2:-auto}"
+        case "$SITE_CA" in auto|letsencrypt|zerossl) ;; *) err "--site-ca: auto|letsencrypt|zerossl"; exit 2 ;; esac
+        shift 2 ;;
       --site-listen) SITE_LISTEN="${2:-}"; SITE_LISTEN_SET=1; shift 2 ;;
       --site-proxy-protocol) SITE_PP=1; SITE_PP_SET=1; shift ;;
       --site-close-80) SITE_CLOSE80=1; shift ;;
@@ -908,6 +930,9 @@ parse_args() {
       --xhttp-json) DO_XHTTP_JSON=1; shift ;;
       --xhttp-skip-dns-check) XH_SKIP_DNS=1; shift ;;
       --xhttp-force) XH_FORCE=1; shift ;;
+      --speed-tune)
+        DO_SPEED_TUNE=1
+        if [[ -n "${2:-}" && "${2,,}" =~ ^(all|sysctl|nginx)$ ]]; then SPEED_TUNE_PART="${2,,}"; shift 2; else shift; fi ;;
       --dpi-check) DO_DPI_CHECK=1; shift ;;
       --audit) DO_AUDIT=1; shift ;;
       --stealth) DO_FINGERPRINT_ONLY=1; shift ;;
@@ -3917,7 +3942,12 @@ server {
 }
 EOF
   [[ "$phase" == "full" ]] || return 0
+  local up="gorecshit_xray_${d//[^A-Za-z0-9]/_}"
   cat <<EOF
+upstream ${up} {
+    server 127.0.0.1:${port};
+    keepalive 64;
+}
 server {
     listen 443 ssl${h2listen};
 EOF
@@ -3932,16 +3962,17 @@ EOF
     client_max_body_size 0;
     location /.well-known/acme-challenge/ { root ${XH_ACME_ROOT}; }
     location ${p} {
-        proxy_pass http://127.0.0.1:${port};
+        proxy_pass http://${up};
         proxy_http_version 1.1;
+        proxy_set_header Connection "";
         proxy_set_header Host \$host;
         proxy_set_header X-Real-IP \$remote_addr;
         proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto https;
         proxy_buffering off;
         proxy_request_buffering off;
-        proxy_read_timeout 3600s;
-        proxy_send_timeout 3600s;
+        proxy_read_timeout 300s;
+        proxy_send_timeout 300s;
     }
 EOF
   if [[ "$theme" == "none" ]]; then
@@ -5016,7 +5047,7 @@ interactive_menu() {
     printf '  %b8)%b 🛡️  Проверка на блокировку и палевность ноды\n' "${C_BOLD}" "${C_RESET}"
     printf '  %b9)%b 🕵️  Скрыть отпечатки сервера\n' "${C_BOLD}" "${C_RESET}"
     printf '  %b10)%b 🌐 Сайт-маскировка (поддомен + сертификат + сайт для REALITY на 127.0.0.1:9443, 12 шаблонов)\n' "${C_BOLD}" "${C_RESET}"
-    printf '  %b11)%b 🧭 Защита от обнаружения: SNI-соседи, новости сайта, «обычный сайт», xhttp/Hysteria2, тест 16 КБ, самопроверка, подписка, нагрузка, ловушка, канарейка, запасная нода\n' "${C_BOLD}" "${C_RESET}"
+    printf '  %b11)%b 🧭 Защита от обнаружения: SNI-соседи, новости сайта, «обычный сайт», xhttp/Hysteria2, тест 16 КБ, самопроверка, подписка, нагрузка, ловушка, канарейка, запасная нода, ускорение (BBR, nginx)\n' "${C_BOLD}" "${C_RESET}"
     printf '  %b12)%b ⚡ Тест скорости интернета на сервере\n' "${C_BOLD}" "${C_RESET}"
     printf '  %b13)%b 🚄 VLESS XHTTP через nginx + TLS (без CDN, как «🇹🇷 Turkey»)\n' "${C_BOLD}" "${C_RESET}"
     menu_sep
@@ -6024,24 +6055,8 @@ configure_sysctl() {
     QDISC="fq_codel"
   fi
 
-  local body="# Managed by ${SCRIPT_NAME} ${VERSION} — BBR + ${QDISC} + throughput buffers
-net.core.default_qdisc = ${QDISC}
-net.ipv4.tcp_congestion_control = bbr
-net.core.rmem_max = 67108864
-net.core.wmem_max = 67108864
-net.core.rmem_default = 1048576
-net.core.wmem_default = 1048576
-net.ipv4.tcp_rmem = 4096 131072 67108864
-net.ipv4.tcp_wmem = 4096 131072 67108864
-net.core.somaxconn = 4096
-net.core.netdev_max_backlog = 16384
-net.ipv4.tcp_fastopen = 3
-net.ipv4.tcp_mtu_probing = 1
-net.ipv4.tcp_slow_start_after_idle = 0
-net.ipv4.tcp_notsent_lowat = 16384
-fs.file-max = 2097152
-net.netfilter.nf_conntrack_max = 1048576
-"
+  _speed_sysctl_body "# Managed by ${SCRIPT_NAME} ${VERSION} — BBR + ${QDISC} + throughput buffers" "$QDISC" 1
+  local body="$SPEED_SYSCTL_BODY"
   write_content /etc/sysctl.d/99-zz-bbr.conf "$body"
 
   # Always liberal conntrack: UFW drops INVALID; without this, NAT/asymmetric TCP can kill live VPN flows
@@ -10294,6 +10309,9 @@ _site_load_state() {
       SITE_THEME) SITE_PREV_THEME="$v"; [[ -n "$SITE_THEME_SET" || "$SITE_REGEN" -eq 1 ]] || SITE_THEME="$v" ;;
       SITE_MODE_ACTIVE) SITE_MODE_ACTIVE="$v" ;;
       SITE_PORT) [[ -n "$SITE_PORT_SET" ]] || SITE_PORT="$v" ;;
+      SITE_REALITY_PORT) [[ -n "$SITE_REALITY_PORT_SET" || ! "$v" =~ ^[0-9]+$ ]] || SITE_REALITY_PORT="$v" ;;
+      SITE_UFW_REALITY) [[ "$v" =~ ^[0-9]+$ ]] && SITE_UFW_REALITY="$v" ;;
+      SITE_CERT_CA) SITE_CERT_CA="$v" ;;
       SITE_LISTEN) [[ -n "$SITE_LISTEN_SET" ]] || SITE_LISTEN="$v" ;;
       SITE_PP) [[ -n "$SITE_PP_SET" ]] || SITE_PP="$v" ;;
       SITE_ROOT) SITE_ROOT="$v" ;;
@@ -10462,6 +10480,94 @@ _site_check_dns() {
   ok "DNS: ${d} → ${pub4}${aaaa:+ / ${aaaa//$'\n'/ }}"
 }
 
+_site_doh_query() {
+  # _site_doh_query URL — JSON DoH-ответ; rc 1 — резолвер недоступен / ответ не JSON DNS
+  local out
+  out="$(curl -fsS --connect-timeout 4 --max-time 8 -H 'accept: application/dns-json' "$1" 2>/dev/null || true)"
+  [[ "$out" == *'"Status"'* ]] || return 1
+  printf '%s' "$out"
+}
+
+_site_doh_answers() {
+  # _site_doh_answers JSON 1|28 — адреса A (1) или AAAA (28) из Answer, по одному на строку
+  grep -oE "\"type\": ?$2,[^}]*\"data\": ?\"[0-9a-fA-F:.]+\"" <<<"$1" \
+    | sed -E 's/.*"data": ?"([^"]+)"$/\1/' || true
+}
+
+_site_check_dns_public() {
+  # _site_check_dns_public DOMAIN PUB4 PUB6 — A/AAAA через публичные DoH Cloudflare и Google (оба), дополнительно к _site_check_dns.
+  # rc 0 — ок или проверка пропущена (DoH недоступен → WARN); rc 1 — домен не указывает на ноду
+  local d="$1" pub4="$2" pub6="$3" name url json st a aaaa ip cname bad=0 checked=0 unreachable=""
+  for url in "https://cloudflare-dns.com/dns-query?name=${d}&type=A" "https://dns.google/resolve?name=${d}&type=A"; do
+    if [[ "$url" == *dns.google* ]]; then name="Google (dns.google)"; else name="Cloudflare (cloudflare-dns.com)"; fi
+    if ! json="$(_site_doh_query "$url")"; then
+      unreachable+="${unreachable:+, }${name%% *}"
+      continue
+    fi
+    st="$(grep -oE '"Status": ?[0-9]+' <<<"$json" | grep -oE '[0-9]+$' | head -1 || true)"
+    if [[ "$st" == 3 ]]; then
+      err "${name}: домен ${d} не существует (NXDOMAIN). Проверьте имя и зону DNS."
+      bad=1; checked=$((checked + 1)); continue
+    elif [[ "$st" != 0 ]]; then
+      unreachable+="${unreachable:+, }${name%% *}"
+      continue
+    fi
+    checked=$((checked + 1))
+    a="$(_site_doh_answers "$json" 1)"
+    # CNAME без A в ответе — спрашиваем A у цели
+    if [[ -z "$a" ]]; then
+      cname="$(grep -oE '"type": ?5,[^}]*"data": ?"[^"]+"' <<<"$json" | sed -E 's/.*"data": ?"([^"]+)"$/\1/; s/\.$//' | tail -1 || true)"
+      if [[ -n "$cname" ]]; then
+        if [[ "$url" == *dns.google* ]]; then
+          json="$(_site_doh_query "https://dns.google/resolve?name=${cname}&type=A" || true)"
+        else
+          json="$(_site_doh_query "https://cloudflare-dns.com/dns-query?name=${cname}&type=A" || true)"
+        fi
+        a="$(_site_doh_answers "$json" 1)"
+      fi
+    fi
+    if [[ "$url" == *dns.google* ]]; then
+      json="$(_site_doh_query "https://dns.google/resolve?name=${d}&type=AAAA" || true)"
+    else
+      json="$(_site_doh_query "https://cloudflare-dns.com/dns-query?name=${d}&type=AAAA" || true)"
+    fi
+    aaaa="$(_site_doh_answers "$json" 28)"
+    if [[ -z "$a" && -z "$aaaa" ]]; then
+      err "${name}: у ${d} нет A/AAAA. Создайте A-запись ${d} → ${pub4:-<IP ноды>}."
+      bad=1; continue
+    fi
+    while IFS= read -r ip; do
+      [[ -n "$ip" ]] || continue
+      [[ -n "$pub4" && "$ip" == "$pub4" ]] && continue
+      if _site_ip_is_cloudflare "$ip"; then
+        err "${name}: ${d} → ${ip} — это адрес прокси Cloudflare (оранжевое облако). Переключите запись на «DNS only» (серое облако): домен должен указывать напрямую на IP ноды ${pub4:-}."
+      elif [[ -z "$pub4" ]]; then
+        warn "${name}: ${d} → ${ip}, а внешний IPv4 ноды определить не удалось — сверьте вручную"
+        continue
+      else
+        err "${name}: A-запись ${d} → ${ip}, а IP этой ноды ${pub4}. Исправьте A-запись (если только что меняли — подождите TTL)."
+      fi
+      bad=1
+    done <<<"$a"
+    while IFS= read -r ip; do
+      [[ -n "$ip" ]] || continue
+      [[ -n "$pub6" && "${ip,,}" == "${pub6,,}" ]] && continue
+      if [[ "${ip,,}" =~ ^(2400:cb00|2405:8100|2405:b500|2606:4700|2803:f800|2c0f:f248|2a06:98c) ]]; then
+        err "${name}: AAAA ${d} → ${ip} — прокси Cloudflare (оранжевое облако). Переключите запись на «DNS only» (серое облако) или удалите AAAA."
+      else
+        err "${name}: AAAA-запись ${d} → ${ip} не совпадает с IPv6 ноды (${pub6:-нет IPv6}). Удалите AAAA или исправьте."
+      fi
+      bad=1
+    done <<<"$aaaa"
+  done
+  if [[ -n "$unreachable" ]]; then
+    warn "Публичный DNS ${unreachable} недоступен — проверяю только доступными резолверами и обычной проверкой DNS"
+  fi
+  [[ "$bad" -eq 0 ]] || return 1
+  [[ "$checked" -gt 0 ]] && ok "Публичный DNS (Cloudflare/Google DoH, проверено: ${checked}): ${d} указывает на IP ноды"
+  return 0
+}
+
 _site_access_log_line() {
   # access_log off по умолчанию; с --probe-alert — лог ловушки (формат в conf.d, иначе nginx -t упадёт)
   if [[ "${SITE_TRAP:-0}" -eq 1 && -f "${GS_TRAP_FMT_CONF:-/nonexistent}" ]]; then
@@ -10561,28 +10667,280 @@ _site_write_nginx_conf() {
   } >"$SITE_NGINX_CONF"
 }
 
+_site_norm_port() {
+  # _site_norm_port VALUE — печатает порт без ведущих нулей; rc 1 — не целое 1–65535
+  local p="${1//[[:space:]]/}"
+  [[ "$p" =~ ^[0-9]{1,5}$ ]] || return 1
+  p=$((10#$p))
+  (( p >= 1 && p <= 65535 )) || return 1
+  printf '%s' "$p"
+}
+
+_site_port_listeners() {
+  # _site_port_listeners PORT — строки ss по TCP-слушателям порта: «адрес процесс»
+  local line addr proc
+  while IFS= read -r line; do
+    [[ -n "$line" ]] || continue
+    addr="$(ss_local_addr "$line")"
+    proc="$(sed -n 's/.*users:(("\([^"]*\)".*/\1/p' <<<"$line" | head -1 || true)"
+    printf '%s %s\n' "${addr:-?}" "${proc:-?}"
+  done < <(ss -Hltnp "( sport = :$1 )" 2>/dev/null || true)
+}
+
+_site_xhttp_local_ports() {
+  # локальные порты Xray из установок XHTTP (меню 13): xhttp-*.env и nginx-конфиги этих доменов
+  local d p f
+  while IFS= read -r d; do
+    [[ -n "$d" ]] || continue
+    p="$(_xh_state_get "$(_xh_state_file "$d")" XH_PORT)"
+    [[ "$p" =~ ^[0-9]+$ ]] && printf '%s\n' "$p"
+    f="$(_xh_conf_file "$d")"
+    [[ -f "$f" ]] || continue
+    sed -nE 's/^[[:space:]]*server[[:space:]]+127\.0\.0\.1:([0-9]+)[[:space:]]*;.*/\1/p' "$f"
+  done < <(_xh_state_domains) | sort -u
+}
+
+_site_reality_port_check() {
+  # _site_reality_port_check — предупреждения (не отказ) о занятости публичного порта REALITY
+  local rp="$SITE_REALITY_PORT" addr proc lb_proc="" pub_proc="" xp
+  while read -r addr proc; do
+    [[ -n "$addr" ]] || continue
+    if ss_is_loopback_addr "$addr"; then
+      [[ -n "$lb_proc" ]] || lb_proc="$proc"
+    else
+      [[ -n "$pub_proc" ]] || pub_proc="$proc"
+    fi
+  done < <(_site_port_listeners "$rp")
+  xp="$(_site_xhttp_local_ports | grep -x "$rp" | head -1 || true)"
+  # любой слушатель только на 127.0.0.1/::1 мешает Xray занять 0.0.0.0:PORT («address already in use»)
+  if [[ -n "$xp" ]] || [[ -n "$lb_proc" && -z "$pub_proc" ]]; then
+    if [[ -n "$xp" ]]; then
+      warn "Порт ${rp}: на 127.0.0.1:${rp} Xray принимает XHTTP от nginx (меню 13). Если поставить REALITY на публичный ${rp}, Xray не сможет занять 0.0.0.0:${rp} («address already in use»). Выберите другой порт REALITY или уберите/перенесите XHTTP из меню 13."
+    else
+      if _site_xray_proc "$lb_proc"; then
+        warn "Порт ${rp} слушается только локально (127.0.0.1:${rp}, «${lb_proc}») — похоже на XHTTP из меню 13 за nginx. Публичный REALITY на ${rp} с ним столкнётся («address already in use»). Выберите другой порт."
+      else
+        warn "Порт ${rp} слушается только локально (127.0.0.1:${rp}, «${lb_proc}»). Публичный REALITY на ${rp} с ним столкнётся («address already in use»). Выберите другой порт или освободите ${rp}."
+      fi
+    fi
+    return 0
+  fi
+  if [[ -n "$pub_proc" ]]; then
+    if _site_xray_proc "$pub_proc"; then
+      log "Порт REALITY ${rp} уже слушает «${pub_proc}» — это Xray, всё в порядке"
+    elif [[ "$pub_proc" == nginx* ]] && [[ "$rp" == 443 ]]; then
+      warn "Порт 443 держит nginx — REALITY на 443 не запустится, пока nginx на нём (режим public сайта или XHTTP меню 13)"
+    else
+      warn "Порт REALITY ${rp} сейчас держит «${pub_proc}» (не Xray) — Xray не сможет открыть на нём inbound. Выберите другой порт или освободите ${rp}."
+    fi
+  fi
+  return 0
+}
+
+_site_validate_reality_port() {
+  # нормализует SITE_REALITY_PORT; rc 1 — недопустимое значение (сообщение уже напечатано)
+  local p
+  if ! p="$(_site_norm_port "$SITE_REALITY_PORT")"; then
+    err "Некорректный порт REALITY «${SITE_REALITY_PORT}» (нужно целое 1–65535; по умолчанию 443)"
+    return 1
+  fi
+  SITE_REALITY_PORT="$p"
+  if [[ "$p" == 80 ]]; then
+    err "Порт REALITY 80 нельзя: 80 держит nginx для выпуска сертификата (HTTP-01) и редиректа на https"
+    return 1
+  fi
+  if [[ "$p" == "$SITE_PORT" ]]; then
+    err "Порт REALITY ${p} совпадает с локальным портом сайта (--site-port ${SITE_PORT}) — выберите другой, например 443 или 10000"
+    return 1
+  fi
+  return 0
+}
+
+_site_prompt_reality_port() {
+  # интерактив: публичный порт REALITY для клиентов; Enter — сохранённый/443.
+  # Не спрашиваем при --reality-port, --yes и без терминала.
+  [[ -z "$SITE_REALITY_PORT_SET" ]] || return 0
+  [[ "${CLI_ASSUME_YES:-0}" -eq 0 ]] && _tty_usable || return 0
+  local ans p
+  while true; do
+    ans=""
+    prompt_user "Порт REALITY для клиентов (Enter = ${SITE_REALITY_PORT}): " ans
+    ans="$(tr -d ' \r' <<<"$ans")"
+    if [[ -z "$ans" ]]; then
+      p="$SITE_REALITY_PORT"
+    else
+      p="$ans"
+    fi
+    if ! p="$(_site_norm_port "$p")"; then
+      warn "Порт — целое число 1–65535 (например 443 или 10000)"
+      continue
+    fi
+    if [[ "$p" == 80 ]]; then
+      warn "Порт 80 нельзя: его использует nginx для сертификата и редиректа"
+      continue
+    fi
+    if [[ "$p" == "$SITE_PORT" ]]; then
+      warn "Порт ${p} — локальный порт сайта (--site-port), для REALITY нужен другой"
+      continue
+    fi
+    SITE_REALITY_PORT="$p"
+    break
+  done
+  _site_reality_port_check
+  return 0
+}
+
+_site_le_should_fallback() {
+  # _site_le_should_fallback LOGFILE — rc 0, если Let's Encrypt упёрся в лимит или недоступен
+  # (а не ошибка проверки домена: DNS, закрытый 80, неверный ответ на challenge)
+  local f="$1"
+  grep -qiE 'invalid response|fetching http://|unauthorized|timeout during connect|connection refused|dns problem|no valid ip|incorrect txt' "$f" && return 1
+  grep -qiE 'rate ?limit|too many (certificates|failed|requests|registrations)|error:ratelimited|retry after|\b429\b|could not get nonce|cannot init api|service unavailable|bad gateway|\b50[0-4]\b|internal server error|failed to connect to acme|could not resolve host|letsencrypt\.org.*(max retries exceeded|connectionerror|connection timed out|temporary failure in name resolution)|network is unreachable' "$f"
+}
+
+_site_acme_install() {
+  # pinned acme.sh (как в selfsni.sh): версия 3.1.7 + sha256; rc 1 — не удалось
+  local sha="35bf6b947478666be137f938f77c5089954f120798220e6fff390949c5ea5692"
+  local url="https://raw.githubusercontent.com/acmesh-official/acme.sh/3.1.7/acme.sh" t got
+  if [[ -x "${SITE_ACME_HOME}/acme.sh" && "$(cat "${SITE_ACME_HOME}/.gorecshit-sha256" 2>/dev/null)" == "$sha" ]]; then
+    return 0
+  fi
+  command -v sha256sum >/dev/null 2>&1 || { warn "нет sha256sum — acme.sh не проверяю и не ставлю"; return 1; }
+  t="$(mktemp -d)"
+  if ! curl -fsSL -m 90 --retry 2 -o "$t/acme.sh" "$url" 2>/dev/null; then
+    rm -rf "$t"; warn "Не удалось скачать acme.sh 3.1.7 с raw.githubusercontent.com"; return 1
+  fi
+  got="$(sha256sum "$t/acme.sh" | awk '{print $1}')"
+  if [[ "$got" != "$sha" ]]; then
+    rm -rf "$t"; warn "sha256 acme.sh не совпал (получено ${got:0:16}…, ожидалось ${sha:0:16}…) — файл НЕ запущен"; return 1
+  fi
+  mkdir -p "$SITE_ACME_HOME"
+  if ! ( cd "$t" && sh ./acme.sh --install --home "$SITE_ACME_HOME" --nocron --noprofile --auto-upgrade 0 --no-color </dev/null ) >>/var/log/gorecshit-acme.log 2>&1; then
+    rm -rf "$t"; warn "Установка acme.sh не удалась (см. /var/log/gorecshit-acme.log)"; return 1
+  fi
+  rm -rf "$t"
+  [[ -x "${SITE_ACME_HOME}/acme.sh" ]] || return 1
+  printf '%s' "$sha" >"${SITE_ACME_HOME}/.gorecshit-sha256"
+  ok "acme.sh 3.1.7 установлен в ${SITE_ACME_HOME} (sha256 совпал)"
+}
+
+_site_acme() { "${SITE_ACME_HOME}/acme.sh" --home "$SITE_ACME_HOME" --config-home "$SITE_ACME_HOME" --no-color "$@" </dev/null; }
+
+_site_acme_renew_timer() {
+  # ежедневное продление acme.sh (свой cron не ставится: --nocron) + reload nginx из --reloadcmd
+  cat >/etc/systemd/system/gorecshit-acme-renew.service <<EOF
+[Unit]
+Description=gorecshit: renew ZeroSSL site certificate (acme.sh)
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=${SITE_ACME_HOME}/acme.sh --cron --home ${SITE_ACME_HOME} --config-home ${SITE_ACME_HOME} --no-color
+EOF
+  cat >/etc/systemd/system/gorecshit-acme-renew.timer <<'EOF'
+[Unit]
+Description=gorecshit: daily ZeroSSL renewal check (acme.sh)
+
+[Timer]
+OnCalendar=*-*-* 04:23:00
+RandomizedDelaySec=1h
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+  systemctl daemon-reload >/dev/null 2>&1 || true
+  systemctl enable --now gorecshit-acme-renew.timer >/dev/null 2>&1 \
+    && ok "Автопродление ZeroSSL: gorecshit-acme-renew.timer (ежедневно, после продления reload nginx)" \
+    || warn "Не удалось включить gorecshit-acme-renew.timer — продление вручную: ${SITE_ACME_HOME}/acme.sh --cron --home ${SITE_ACME_HOME}"
+}
+
+_site_issue_zerossl() {
+  # выпуск через ZeroSSL (acme.sh сам получает EAB по почте — аккаунт ZeroSSL не нужен), ECDSA;
+  # сертификат кладётся в /etc/letsencrypt/live/DOMAIN/ (обычные файлы), nginx его читает как раньше
+  local d="$SITE_DOMAIN" live="/etc/letsencrypt/live/${SITE_DOMAIN}" email="${SITE_EMAIL:-}" rc=0
+  _site_acme_install || return 1
+  [[ -n "$email" ]] || email="gorecshit-$(od -An -N5 -tx1 /dev/urandom | tr -d ' \n')@${d}"
+  log "Выпуск сертификата ZeroSSL для ${d} через acme.sh (HTTP-01, ECDSA)…"
+  _site_acme --register-account -m "$email" --server zerossl >>/var/log/gorecshit-acme.log 2>&1 \
+    || { warn "ZeroSSL не зарегистрировал аккаунт (см. /var/log/gorecshit-acme.log)"; return 1; }
+  _site_acme --issue -d "$d" -w "$SITE_ACME_ROOT" --server zerossl --keylength ec-256 >>/var/log/gorecshit-acme.log 2>&1 || rc=$?
+  [[ "$rc" -eq 2 ]] && rc=0   # 2 = сертификат уже есть и срок не подошёл
+  if [[ "$rc" -ne 0 ]]; then
+    warn "ZeroSSL не выпустил сертификат (см. /var/log/gorecshit-acme.log)"; return 1
+  fi
+  # certbot хранит live/ как симлинки в archive/: симлинки убираем (их копия — в бэкапе запуска),
+  # иначе acme.sh записал бы ZeroSSL поверх архива certbot
+  if [[ -L "${live}/fullchain.pem" || -L "${live}/privkey.pem" ]]; then
+    backup_file "$live"
+    rm -f "${live}/fullchain.pem" "${live}/privkey.pem" "${live}/cert.pem" "${live}/chain.pem"
+  fi
+  mkdir -p "$live"
+  _site_acme --install-cert -d "$d" --ecc \
+    --fullchain-file "${live}/fullchain.pem" --key-file "${live}/privkey.pem" \
+    --reloadcmd 'nginx -t >/dev/null 2>&1 && systemctl reload nginx' >>/var/log/gorecshit-acme.log 2>&1 \
+    || { warn "acme.sh --install-cert не удался (см. /var/log/gorecshit-acme.log)"; return 1; }
+  chmod 600 "${live}/privkey.pem" 2>/dev/null || true
+  _site_acme_renew_timer
+  SITE_CERT_CA="zerossl"
+  return 0
+}
+
 _site_print_panel_values() {
-  local d="$SITE_DOMAIN" target xver=0
+  local d="$SITE_DOMAIN" target xver=0 rp="${SITE_REALITY_PORT:-443}" sid
   target="${SITE_LISTEN}:${SITE_PORT}"
   [[ "$SITE_PP" -eq 1 ]] && xver=1
+  sid="$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
   echo
   menu_sep
   printf '%b📋 Что вставить в панель Remnawave (сам скрипт панель НЕ меняет):%b\n' "${C_BOLD}" "${C_RESET}"
-  echo "  Config Profiles → профиль ноды → inbound VLESS REALITY (порт 443) → streamSettings.realitySettings:"
+  echo "  Порт REALITY для клиентов: ${rp}"
+  echo "  Config Profiles → профиль ноды → inbound VLESS REALITY (порт ${rp}) → streamSettings.realitySettings:"
   echo
   echo "    \"target\": \"${target}\",          ← в старых xray это поле называется \"dest\""
   echo "    \"serverNames\": [\"${d}\"],"
   echo "    \"xver\": ${xver}"
   echo
   echo "  privateKey / shortIds НЕ меняйте. Рекомендуется: \"flow\": \"xtls-rprx-vision\" у клиентов."
-  echo "  Hosts → у хостов этой ноды поле SNI = ${d} (иначе клиенты пришлют старый SNI)."
+  echo
+  echo "  Готовый inbound VLESS REALITY (порт ${rp}) — добавить в \"inbounds\" профиля (весь профиль не заменяйте):"
+  cat <<JSON
+  {
+    "tag": "VLESS-REALITY-${rp}",
+    "listen": "0.0.0.0",
+    "port": ${rp},
+    "protocol": "vless",
+    "settings": { "clients": [], "decryption": "none" },
+    "sniffing": { "enabled": true, "routeOnly": true, "destOverride": ["http", "tls", "quic"] },
+    "streamSettings": {
+      "network": "raw",
+      "security": "reality",
+      "realitySettings": {
+        "show": false,
+        "xver": ${xver},
+        "target": "${target}",
+        "serverNames": ["${d}"],
+        "privateKey": "<privateKey из панели>",
+        "shortIds": ["${sid}"]
+      }
+    }
+  }
+JSON
+  echo "  Если inbound REALITY уже есть — поменяйте в нём только \"port\": ${rp} и поля выше, privateKey оставьте свой."
+  echo
+  echo "  Hosts → хост этой ноды: адрес ${d}, порт ${rp}, SNI ${d}, flow xtls-rprx-vision, fingerprint chrome."
+  echo "  ⚠ Домен из serverNames (${d}) должен указывать напрямую на IP этой ноды (в Cloudflare — серое облако, без проксирования), иначе фильтры SNI у хостера режут REALITY."
   echo "  Плавный переход: на время добавьте ${d} в serverNames рядом со старыми именами, смените SNI"
   echo "  в Hosts, дождитесь обновления подписок (сутки), затем уберите старые имена."
   if [[ "$SITE_PP" -eq 1 ]]; then
     echo "  xver=1 обязателен: nginx на ${target} ждёт PROXY protocol — без него сайт через REALITY не откроется."
   fi
   if [[ "$SITE_MODE_ACTIVE" == "public" ]]; then
-    echo "  Режим public: nginx сам слушает 443. Если REALITY на другом порту — target тот же (${target})."
+    if [[ "${SITE_REALITY_PORT:-443}" == 443 ]]; then
+      echo "  Режим public: nginx сам слушает 443. Если REALITY на другом порту — target тот же (${target})."
+    else
+      echo "  Режим public: nginx сам слушает 443 — с REALITY на порту ${SITE_REALITY_PORT} он не конфликтует; target тот же (${target})."
+    fi
     echo "  На ноде с remnanode public ломает профили с 443 — вернуть selfsteal: sudo gorecshit --site-fix-443"
   fi
   case "$SITE_NET_HOST" in
@@ -10602,6 +10960,55 @@ _site_restore_after_fail() {
     [[ -e "${BACKUP_DIR}${f}" || -L "${BACKUP_DIR}${f}" ]] && cp -a "${BACKUP_DIR}${f}" "$f"
   done
   nginx -t >/dev/null 2>&1 && systemctl reload nginx 2>/dev/null || true
+}
+
+_site_strict_tls_check() {
+  # _site_strict_tls_check [audit] — локальный сайт: TLS 1.3 (openssl s_client -tls1_3, SNI) и HTTP/2 с валидным сертификатом
+  # (curl --http2 --resolve). rc 0 — ок; rc 1 — ошибка (сообщения уже напечатаны)
+  local mode="${1:-install}" d="$SITE_DOMAIN" addr so out bad=0
+  local -a pp=()
+  addr="${SITE_LISTEN}:${SITE_PORT}"
+  [[ "$SITE_LISTEN" == *:* ]] && addr="[${SITE_LISTEN}]:${SITE_PORT}"
+  if [[ "${SITE_PP:-0}" -eq 1 ]]; then
+    # nginx ждёт PROXY protocol — обычный TLS-клиент не подойдёт; проверяем curl с --haproxy-protocol
+    if ! curl --help all 2>/dev/null | grep -q -- '--haproxy-protocol'; then
+      if [[ "$mode" == audit ]]; then _audit_warn "proxy_protocol: curl без --haproxy-protocol — проверку TLS 1.3 пропускаю"; else warn "proxy_protocol: curl без --haproxy-protocol — проверку TLS 1.3 пропускаю"; fi
+      return 0
+    fi
+    pp=(--haproxy-protocol)
+    out="$(curl -sS -v -o /dev/null --connect-timeout 4 --max-time 10 --haproxy-protocol --tlsv1.3 --tls-max 1.3 \
+          --resolve "${d}:${SITE_PORT}:${SITE_LISTEN}" "https://${d}:${SITE_PORT}/" 2>&1 || true)"
+    if grep -qE 'SSL connection using TLSv1\.3' <<<"$out"; then
+      if [[ "$mode" == audit ]]; then _audit_ok "TLS 1.3 на ${addr} (через PROXY protocol)"; else ok "TLS 1.3 на ${addr} (через PROXY protocol)"; fi
+    else
+      if [[ "$mode" == audit ]]; then _audit_err "Сайт на ${addr} не отвечает по TLS 1.3 (через PROXY protocol) — REALITY требует TLS 1.3. Проверьте: nginx -t; grep ssl_protocols ${SITE_NGINX_CONF}; journalctl -u nginx -n 30"; else err "Сайт на ${addr} не отвечает по TLS 1.3 (через PROXY protocol) — REALITY требует TLS 1.3. Проверьте: nginx -t; grep ssl_protocols ${SITE_NGINX_CONF}; journalctl -u nginx -n 30"; fi
+      bad=1
+    fi
+  else
+    so="$(timeout 8 openssl s_client -connect "$addr" -servername "$d" -tls1_3 </dev/null 2>/dev/null | tr -d '\0' || true)"
+    if grep -qE 'Protocol *: *TLSv1\.3|New, TLSv1\.3|TLSv1\.3,' <<<"$so" && grep -q 'BEGIN CERTIFICATE' <<<"$so"; then
+      if [[ "$mode" == audit ]]; then _audit_ok "TLS 1.3 на ${addr} (SNI ${d}) работает"; else ok "TLS 1.3 на ${addr} (SNI ${d}) работает"; fi
+    else
+      if [[ "$mode" == audit ]]; then _audit_err "Сайт на ${addr} (SNI ${d}) не отвечает по TLS 1.3 — REALITY требует TLS 1.3. Проверьте: nginx -t; grep -n 'ssl_protocols' ${SITE_NGINX_CONF}; ss -ltnp | grep ':${SITE_PORT} '; journalctl -u nginx -n 30"; else err "Сайт на ${addr} (SNI ${d}) не отвечает по TLS 1.3 — REALITY требует TLS 1.3. Проверьте: nginx -t; grep -n 'ssl_protocols' ${SITE_NGINX_CONF}; ss -ltnp | grep ':${SITE_PORT} '; journalctl -u nginx -n 30"; fi
+      bad=1
+    fi
+  fi
+  out="$(curl -sS --connect-timeout 4 --max-time 10 --http2 "${pp[@]}" --resolve "${d}:${SITE_PORT}:${SITE_LISTEN}" \
+        -o /dev/null -w '%{http_code} %{http_version} %{ssl_verify_result}' "https://${d}:${SITE_PORT}/" 2>&1 || true)"
+  case "$out" in
+    "200 2 0")
+      if [[ "$mode" == audit ]]; then _audit_ok "HTTP/2 на ${addr}: 200, сертификат валиден и подходит к ${d}"; else ok "HTTP/2 на ${addr}: 200, сертификат валиден и подходит к ${d}"; fi ;;
+    "200 2 "*)
+      if [[ "$mode" == audit ]]; then _audit_err "HTTP/2 отвечает, но сертификат не прошёл проверку (код ${out##* }): не тот домен, истёк или нет цепочки. Проверьте: openssl x509 -in /etc/letsencrypt/live/${d}/fullchain.pem -noout -subject -enddate; date"; else err "HTTP/2 отвечает, но сертификат не прошёл проверку (код ${out##* }): не тот домен, истёк или нет цепочки. Проверьте: openssl x509 -in /etc/letsencrypt/live/${d}/fullchain.pem -noout -subject -enddate; date"; fi
+      bad=1 ;;
+    "200 1.1 "*)
+      if [[ "$mode" == audit ]]; then _audit_err "Сайт отвечает по HTTP/1.1, а не HTTP/2 — включите http2 в ${SITE_NGINX_CONF} (listen … ssl http2 или http2 on;)"; else err "Сайт отвечает по HTTP/1.1, а не HTTP/2 — включите http2 в ${SITE_NGINX_CONF} (listen … ssl http2 или http2 on;)"; fi
+      bad=1 ;;
+    *)
+      if [[ "$mode" == audit ]]; then _audit_err "HTTP/2-проверка https://${d}:${SITE_PORT}/ через ${addr} не прошла: ${out:-нет ответа}. Проверьте: nginx -t; systemctl status nginx"; else err "HTTP/2-проверка https://${d}:${SITE_PORT}/ через ${addr} не прошла: ${out:-нет ответа}. Проверьте: nginx -t; systemctl status nginx"; fi
+      bad=1 ;;
+  esac
+  return "$bad"
 }
 
 _site_local_get() {
@@ -10633,7 +11040,7 @@ _site_preview_dns() {
   local p4 p6
   p4="$(_audit_detect_public_ipv4 2>/dev/null || true)"
   p6="$(_audit_detect_public_ipv6 2>/dev/null || true)"
-  if _site_check_dns "$SITE_DOMAIN" "$p4" "$p6"; then
+  if _site_check_dns "$SITE_DOMAIN" "$p4" "$p6" && _site_check_dns_public "$SITE_DOMAIN" "$p4" "$p6"; then
     return 0
   fi
   warn "Домен ${SITE_DOMAIN} сейчас не указывает на эту ноду. Можно указать другой (n) или отменить (0)."
@@ -10681,7 +11088,7 @@ _site_confirm_setup() {
     pub=""
     [[ "$SITE_MODE_ACTIVE" == public ]] && pub=' + публичный 443'
     ans=""
-    prompt_user "Домен ${SITE_DOMAIN}, режим ${SITE_MODE_ACTIVE}, сайт на ${SITE_LISTEN}:${SITE_PORT}${pub}. [Y] продолжить / [n] изменить домен / [0] отмена: " ans
+    prompt_user "Домен ${SITE_DOMAIN}, режим ${SITE_MODE_ACTIVE}, сайт на ${SITE_LISTEN}:${SITE_PORT}${pub}, порт REALITY ${SITE_REALITY_PORT}. [Y] продолжить / [n] изменить домен / [0] отмена: " ans
     ans="$(tr -d ' \r' <<<"$ans")"
     if [[ -z "$ans" || "$ans" =~ ^[YyДд]$ || "$ans" =~ ^([Yy][Ee][Ss]|[Дд][Аа])$ ]]; then
       if _site_domain_blocked; then
@@ -10759,6 +11166,13 @@ configure_site() {
   if [[ -n "$SITE_EMAIL" && ! "$SITE_EMAIL" =~ ^[^@[:space:]]+@[^@[:space:]]+\.[^@[:space:]]+$ ]]; then
     err "Некорректный --site-email: ${SITE_EMAIL}"; return 1
   fi
+  # --- публичный порт REALITY (v2.11.0) ---
+  _site_prompt_reality_port
+  if ! _site_validate_reality_port; then
+    [[ -n "$SITE_REALITY_PORT_SET" ]] && err "Исправьте --reality-port"
+    return 1
+  fi
+  [[ -n "$SITE_REALITY_PORT_SET" || "${CLI_ASSUME_YES:-0}" -eq 1 ]] && _site_reality_port_check
 
   # --- режим ---
   # v2.8.3: на хосте с remnanode auto = ВСЕГДА selfsteal. Свободный сейчас 443 ничего не значит:
@@ -10845,6 +11259,10 @@ configure_site() {
       "${C_YEL}" "${C_RESET}" "$SITE_DOMAIN" "$SITE_THEME" "$SITE_DOMAIN" "$SITE_NGINX_CONF" "$SITE_LISTEN" "$SITE_PORT" \
       "$([[ "$SITE_PP" -eq 1 ]] && echo ' proxy_protocol')" "$([[ "$SITE_MODE_ACTIVE" == public ]] && echo ' + public 443')" \
       "$([[ "$SITE_CLOSE80" -eq 1 ]] && echo ' (закрыть после выпуска)')" "$SITE_STATE_FILE"
+    printf '%b[DRY]%b порт REALITY для клиентов: %s; UFW (если активен): ufw allow %s/tcp comment gorecshit-reality%s; state: SITE_REALITY_PORT=%s\n' \
+      "${C_YEL}" "${C_RESET}" "$SITE_REALITY_PORT" "$SITE_REALITY_PORT" \
+      "$([[ -n "$SITE_UFW_REALITY" && "$SITE_UFW_REALITY" != "$SITE_REALITY_PORT" ]] && echo "; убрать прежнее правило gorecshit-reality для ${SITE_UFW_REALITY}")" \
+      "$SITE_REALITY_PORT"
     SITE_ROOT="/var/www/${SITE_DOMAIN}"
     _site_print_panel_values
     return 0
@@ -10857,7 +11275,7 @@ configure_site() {
   pub6="$(_audit_detect_public_ipv6 2>/dev/null || true)"
   if [[ "$SITE_SKIP_DNS" -eq 1 ]]; then
     warn "Проверка DNS пропущена (--site-skip-dns-check)"
-  elif ! _site_check_dns "$SITE_DOMAIN" "$pub4" "$pub6"; then
+  elif ! _site_check_dns "$SITE_DOMAIN" "$pub4" "$pub6" || ! _site_check_dns_public "$SITE_DOMAIN" "$pub4" "$pub6"; then
     err "Исправьте DNS и повторите: gorecshit --site-domain ${SITE_DOMAIN}"
     return 1
   fi
@@ -10934,7 +11352,7 @@ configure_site() {
   mkdir -p "${SITE_ACME_ROOT}/.well-known/acme-challenge"
 
   # --- UFW 80 (нужен для HTTP-01; у обычного сайта 80 открыт) ---
-  local ufw80=0 ufw443=0 ufwbr=0
+  local ufw80=0 ufw443=0 ufwbr=0 ufwreality=0 ufwreality_removed=""
   if _site_ufw_active && ! _site_ufw_has_public 80; then
     ufw allow 80/tcp comment 'gorecshit-site-80' >/dev/null 2>&1 || true
     ufw80=1
@@ -10953,14 +11371,36 @@ configure_site() {
     [[ -s "${live}/fullchain.pem" ]] || cert_new=1
     local -a mail=(--register-unsafely-without-email)
     [[ -n "$SITE_EMAIL" ]] && mail=(--email "$SITE_EMAIL")
-    log "Выпуск сертификата Let's Encrypt для ${SITE_DOMAIN} (HTTP-01 через :80)…"
-    if ! certbot certonly --webroot -w "$SITE_ACME_ROOT" -d "$SITE_DOMAIN" --cert-name "$SITE_DOMAIN" \
-         --non-interactive --agree-tos "${mail[@]}" --keep-until-expiring \
-         --deploy-hook 'nginx -t && systemctl reload nginx' 2>&1 | tail -15; then
-      :
+    local cb_log kt=()
+    cb_log="$(mktemp)"
+    # ECDSA для новых сертификатов; существующий ключ certbot сохраняет (renewal conf хранит key_type)
+    if [[ ! -e "/etc/letsencrypt/renewal/${SITE_DOMAIN}.conf" ]] && certbot --help 2>/dev/null | grep -q -- '--key-type'; then
+      kt=(--key-type ecdsa)
     fi
+    if [[ "$SITE_CA" != "zerossl" ]]; then
+      log "Выпуск сертификата Let's Encrypt для ${SITE_DOMAIN} (HTTP-01 через :80)…"
+      certbot certonly --webroot -w "$SITE_ACME_ROOT" -d "$SITE_DOMAIN" --cert-name "$SITE_DOMAIN" \
+           --non-interactive --agree-tos "${mail[@]}" --keep-until-expiring "${kt[@]}" \
+           --deploy-hook 'nginx -t && systemctl reload nginx' >"$cb_log" 2>&1 || true
+      tail -15 "$cb_log"
+      if [[ -s "${live}/fullchain.pem" ]] && openssl x509 -checkend $(( 30 * 86400 )) -noout -in "${live}/fullchain.pem" >/dev/null 2>&1; then
+        SITE_CERT_CA="letsencrypt"
+      fi
+    fi
+    # запасной вариант: ZeroSSL через закреплённый acme.sh (EAB acme.sh получает сам по почте — без аккаунта)
+    # нужен новый сертификат, если файла нет или он истекает < 30 дней (старый файл при неудаче остаётся)
+    if { [[ ! -s "${live}/fullchain.pem" ]] || ! openssl x509 -checkend $(( 30 * 86400 )) -noout -in "${live}/fullchain.pem" >/dev/null 2>&1; } \
+         && { [[ "$SITE_CA" == "zerossl" ]] \
+         || { [[ "$SITE_CA" == "auto" ]] && _site_le_should_fallback "$cb_log"; }; }; then
+      if [[ "$SITE_CA" == "auto" ]]; then
+        warn "Let's Encrypt сейчас не выдаёт сертификат (лимит или сервис недоступен) — пробую ZeroSSL"
+      fi
+      _site_issue_zerossl || true
+    fi
+    rm -f "$cb_log"
     if [[ ! -s "${live}/fullchain.pem" ]]; then
       err "Сертификат не выпущен. Частые причины: A-запись не на этот IP / оранжевое облако Cloudflare; 80/tcp закрыт у хостера; лимит Let's Encrypt (5 в неделю на домен)."
+      [[ "$SITE_CA" == "letsencrypt" ]] && err "Запасной ZeroSSL выключен (--site-ca letsencrypt). Разрешить: --site-ca auto"
       err "Лог: /var/log/letsencrypt/letsencrypt.log"
       _site_restore_after_fail
       [[ "$ufw80" -eq 1 ]] && ufw --force delete allow 80/tcp >/dev/null 2>&1 || true
@@ -10988,6 +11428,26 @@ configure_site() {
     if [[ "$SITE_NET_HOST" -eq 1 && "$SITE_LISTEN" != 127.* ]]; then
       ufw allow from 172.16.0.0/12 to any port "$SITE_PORT" proto tcp comment 'gorecshit-site-bridge' >/dev/null 2>&1 || true
       ufwbr=1
+    fi
+    # v2.11.0: публичный порт REALITY для клиентов (по умолчанию 443)
+    if [[ -n "$SITE_UFW_REALITY" && "$SITE_UFW_REALITY" != "$SITE_REALITY_PORT" ]]; then
+      # порт сменили при повторном запуске — убираем правило, которое добавили для прежнего порта
+      if ufw status 2>/dev/null | grep -qE "^${SITE_UFW_REALITY}/tcp[[:space:]]+ALLOW[[:space:]]+(IN[[:space:]]+)?Anywhere.*# gorecshit-reality"; then
+        ufw --force delete allow "${SITE_UFW_REALITY}/tcp" >/dev/null 2>&1 && ufwreality_removed="$SITE_UFW_REALITY" \
+          && log "UFW: убрано прежнее правило ${SITE_UFW_REALITY}/tcp (gorecshit-reality)"
+      fi
+      SITE_UFW_REALITY=""
+    fi
+    if ! _site_ufw_has_public "$SITE_REALITY_PORT"; then
+      if ufw allow "${SITE_REALITY_PORT}/tcp" comment 'gorecshit-reality' >/dev/null 2>&1; then
+        ufwreality=1
+        SITE_UFW_REALITY="$SITE_REALITY_PORT"
+        ok "UFW: ${SITE_REALITY_PORT}/tcp открыт для REALITY (gorecshit-reality)"
+      else
+        warn "UFW: не удалось открыть ${SITE_REALITY_PORT}/tcp — откройте вручную: ufw allow ${SITE_REALITY_PORT}/tcp"
+      fi
+    else
+      log "UFW: ${SITE_REALITY_PORT}/tcp уже открыт"
     fi
   fi
 
@@ -11054,6 +11514,9 @@ HOOK
     echo "SITE_HTTP_PAGE=${SITE_HTTP_PAGE}"
     echo "SITE_EPOCH=${SITE_EPOCH}"
     echo "SITE_TRAP=${SITE_TRAP:-0}"
+    echo "SITE_REALITY_PORT=${SITE_REALITY_PORT}"
+    [[ -n "$SITE_CERT_CA" ]] && echo "SITE_CERT_CA=${SITE_CERT_CA}"
+    [[ -n "$SITE_UFW_REALITY" ]] && echo "SITE_UFW_REALITY=${SITE_UFW_REALITY}"
     echo "SITE_VERSION=${VERSION}"
   } >"$SITE_STATE_FILE"
 
@@ -11069,6 +11532,8 @@ HOOK
   [[ "$ufw80" -eq 1 ]] && rb_body+=$'\n''command -v ufw >/dev/null && ufw --force delete allow 80/tcp >/dev/null 2>&1 || true'
   [[ "$ufw443" -eq 1 ]] && rb_body+=$'\n''command -v ufw >/dev/null && ufw --force delete allow 443/tcp >/dev/null 2>&1 || true'
   [[ "$ufwbr" -eq 1 ]] && rb_body+=$'\n''command -v ufw >/dev/null && ufw --force delete allow from 172.16.0.0/12 to any port "$SITE_RB_PORT" proto tcp >/dev/null 2>&1 || true'
+  [[ "$ufwreality" -eq 1 ]] && rb_body+=$'\n'"command -v ufw >/dev/null && ufw --force delete allow ${SITE_REALITY_PORT}/tcp >/dev/null 2>&1 || true"
+  [[ -n "$ufwreality_removed" ]] && rb_body+=$'\n'"command -v ufw >/dev/null && ufw allow ${ufwreality_removed}/tcp comment 'gorecshit-reality' >/dev/null 2>&1 || true"
   if [[ "$nginx_installed" -eq 1 ]]; then
     rb_body+=$'\n''if ls /etc/nginx/conf.d/*.conf >/dev/null 2>&1; then nginx -t >/dev/null 2>&1 && systemctl reload nginx 2>/dev/null || true; else systemctl disable --now nginx >/dev/null 2>&1 || true; fi'
   else
@@ -11083,6 +11548,11 @@ HOOK
     ok "Самопроверка: https://${SITE_DOMAIN} через ${SITE_LISTEN}:${SITE_PORT} → 200, сертификат валиден"
   else
     warn "Самопроверка: ${SITE_LISTEN}:${SITE_PORT} ответил «${code:-нет ответа}» — проверьте: nginx -t; journalctl -u nginx"
+  fi
+  SITE_STRICT_FAIL=0
+  if ! _site_strict_tls_check; then
+    SITE_STRICT_FAIL=1
+    err "Строгая самопроверка не пройдена: REALITY отдаёт зондам этот локальный сайт, ему нужны TLS 1.3 и HTTP/2. Сайт установлен, но исправьте nginx и повторите: gorecshit --site-domain ${SITE_DOMAIN}; проверка: gorecshit --audit"
   fi
   if [[ "$SITE_MODE_ACTIVE" == "public" ]]; then
     ok "Сайт открыт: https://${SITE_DOMAIN}/"
@@ -11102,6 +11572,10 @@ run_site_only() {
   if ! configure_site; then
     err "Сайт-маскировка не установлена — см. ошибку выше (при сбое nginx возвращается как был). Откат запуска: $(rollback_hint_cmd)"
     install_cli_command
+    exit 1
+  fi
+  if [[ "${SITE_STRICT_FAIL:-0}" -eq 1 ]]; then
+    err "Сайт-маскировка установлена, но строгая самопроверка TLS 1.3 / HTTP/2 не пройдена (см. выше)"
     exit 1
   fi
   install_cli_command
@@ -11203,20 +11677,28 @@ _audit_site() {
     rm -rf "$tmp"
   fi
 
-  # 4) снаружи: 443 с SNI домена должен отдавать НАШ сертификат (= панель переключена на self-steal)
+  # 3b) TLS 1.3 + HTTP/2 локального сайта (нужны REALITY)
+  if [[ "$SITE_PP" -eq 1 ]] || _site_port_listening "$SITE_PORT"; then
+    _site_strict_tls_check audit || true
+  fi
+
+  # 4) снаружи: порт REALITY (site.env SITE_REALITY_PORT, по умолчанию 443) с SNI домена должен отдавать НАШ сертификат
+  local rp="${SITE_REALITY_PORT:-443}"
+  [[ "$rp" =~ ^[0-9]+$ ]] || rp=443
+  _audit_info "Порт REALITY для клиентов: ${rp} (из ${SITE_STATE_FILE}; сменить: меню 10 или --reality-port N)"
   if [[ -n "$pub" && -s "$live" ]] && command -v openssl >/dev/null 2>&1; then
     local ext loc
-    ext="$(timeout 8 openssl s_client -connect "${pub}:443" -servername "$d" </dev/null 2>/dev/null | openssl x509 -noout -fingerprint -sha256 2>/dev/null | cut -d= -f2 || true)"
+    ext="$(timeout 8 openssl s_client -connect "${pub}:${rp}" -servername "$d" </dev/null 2>/dev/null | openssl x509 -noout -fingerprint -sha256 2>/dev/null | cut -d= -f2 || true)"
     loc="$(openssl x509 -noout -fingerprint -sha256 -in "$live" 2>/dev/null | cut -d= -f2 || true)"
     if [[ -z "$ext" ]]; then
-      _audit_warn "${pub}:443 с SNI ${d} не отдал сертификат — REALITY на 443 не настроен на этот домен?"
+      _audit_warn "${pub}:${rp} с SNI ${d} не отдал сертификат — REALITY на ${rp} не настроен на этот домен?"
     elif [[ "$ext" == "$loc" ]]; then
-      _audit_ok "Снаружи ${pub}:443 (SNI ${d}) отдаёт ваш сертификат — маскировка работает"
+      _audit_ok "Снаружи ${pub}:${rp} (SNI ${d}) отдаёт ваш сертификат — маскировка работает"
     else
-      _audit_warn "Снаружи ${pub}:443 (SNI ${d}) отдаёт ЧУЖОЙ сертификат — в панели ещё старый target/dest"
+      _audit_warn "Снаружи ${pub}:${rp} (SNI ${d}) отдаёт ЧУЖОЙ сертификат — в панели ещё старый target/dest"
     fi
   fi
-  _audit_info "Сверьте в панели: target/dest = ${SITE_LISTEN}:${SITE_PORT}, serverNames содержит ${d}, xver = $([[ "$SITE_PP" -eq 1 ]] && echo 1 || echo 0), SNI в Hosts = ${d}"
+  _audit_info "Сверьте в панели: inbound REALITY port = ${rp}, target/dest = ${SITE_LISTEN}:${SITE_PORT}, serverNames содержит ${d}, xver = $([[ "$SITE_PP" -eq 1 ]] && echo 1 || echo 0), SNI в Hosts = ${d}"
 }
 
 site_fix_443() {
@@ -11349,11 +11831,17 @@ _audit_site_port443() {
     fi
   done
   # 3) сайт в режиме public на ноде
-  local st_mode=""
+  local st_mode="" st_rp=""
   [[ -f "$SITE_STATE_FILE" ]] && st_mode="$(sed -n 's/^SITE_MODE_ACTIVE=//p' "$SITE_STATE_FILE" | head -1)"
+  [[ -f "$SITE_STATE_FILE" ]] && st_rp="$(sed -n 's/^SITE_REALITY_PORT=//p' "$SITE_STATE_FILE" | head -1)"
+  [[ "$st_rp" =~ ^[0-9]+$ ]] || st_rp=443
   if [[ "$st_mode" == "public" ]] || _site_conf_has_public443; then
-    _audit_warn "Сайт-маскировка в режиме public на ноде: nginx займёт 443, как только он освободится, и Xray-профиль на 443 сломается. Исправить: ${fix}"
-    bad=1
+    if [[ "$st_rp" != 443 ]] && ! _audit_in_list 443 "${DETECTED_CLIENT_PORTS[@]:-}"; then
+      _audit_info "Сайт-маскировка в режиме public (nginx на 443); порт REALITY по ${SITE_STATE_FILE} — ${st_rp}, nginx на 443 с ним не конфликтует"
+    else
+      _audit_warn "Сайт-маскировка в режиме public на ноде: nginx займёт 443, как только он освободится, и Xray-профиль на 443 сломается. Исправить: ${fix}"
+      bad=1
+    fi
   fi
   [[ "$bad" -eq 0 ]] && _audit_ok "443 не занят сторонним веб-сервером; сайт (если есть) только на локальном порту для REALITY"
   return 0
@@ -13245,6 +13733,641 @@ spare_import() {
   echo "Запуск: cd ${dst}/spare && bash bringup.sh www.<новый-домен> [IP панели]"
 }
 
+# ---------- v2.11.0: ускорение ноды (меню 11 → 21, --speed-tune) ----------
+# 1) sysctl: BBR + fq + буферы (/etc/sysctl.d/99-zz-bbr.conf, значения как в speed-tune.sh и configure_sysctl)
+# 2) nginx → Xray (xhttp): upstream keepalive 64, без буферизации, http/1.1, Connection "", таймауты 300s, http2
+# Xray и параметры xhttp (packet-up, GET, X-Data, xmux …) не трогаются. Панель Remnawave не трогается.
+SPEED_TUNE_BACKUP_ROOT="/var/lib/gorecshit"
+SPEED_NGINX_ETC="/etc/nginx"
+SPEED_SYSCTL_FILE="/etc/sysctl.d/99-zz-bbr.conf"
+SPEED_MODULES_FILE="/etc/modules-load.d/gorecshit-bbr.conf"
+SPEED_SYSCTL_BODY=""
+SPEED_SYSCTL_KEYS="net.core.default_qdisc net.ipv4.tcp_congestion_control net.core.rmem_max net.core.wmem_max net.core.rmem_default net.core.wmem_default net.ipv4.tcp_rmem net.ipv4.tcp_wmem net.core.somaxconn net.core.netdev_max_backlog net.ipv4.tcp_fastopen net.ipv4.tcp_mtu_probing net.ipv4.tcp_slow_start_after_idle net.ipv4.tcp_notsent_lowat fs.file-max net.netfilter.nf_conntrack_max"
+
+_speed_sysctl_body() {
+  # _speed_sysctl_body HEADER QDISC WITH_BBR(1|0) → SPEED_SYSCTL_BODY
+  local header="$1" qdisc="$2" bbr="${3:-1}"
+  SPEED_SYSCTL_BODY="${header}
+net.core.default_qdisc = ${qdisc}
+"
+  if [[ "$bbr" -eq 1 ]]; then
+    SPEED_SYSCTL_BODY+="net.ipv4.tcp_congestion_control = bbr
+"
+  fi
+  SPEED_SYSCTL_BODY+="net.core.rmem_max = 67108864
+net.core.wmem_max = 67108864
+net.core.rmem_default = 1048576
+net.core.wmem_default = 1048576
+net.ipv4.tcp_rmem = 4096 131072 67108864
+net.ipv4.tcp_wmem = 4096 131072 67108864
+net.core.somaxconn = 4096
+net.core.netdev_max_backlog = 16384
+net.ipv4.tcp_fastopen = 3
+net.ipv4.tcp_mtu_probing = 1
+net.ipv4.tcp_slow_start_after_idle = 0
+net.ipv4.tcp_notsent_lowat = 16384
+fs.file-max = 2097152
+net.netfilter.nf_conntrack_max = 1048576
+"
+}
+
+_tune_bbr_available() {
+  # rc 0 — bbr есть среди доступных; при apply пробуем modprobe tcp_bbr
+  local avail=""
+  if [[ "${DRY_RUN:-0}" -eq 0 ]]; then modprobe tcp_bbr >/dev/null 2>&1 || true; fi
+  avail="$(sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null || cat /proc/sys/net/ipv4/tcp_available_congestion_control 2>/dev/null || true)"
+  [[ " ${avail} " == *" bbr "* ]]
+}
+
+_tune_norm() { tr -s '[:space:]' ' ' <<<"${1:-}" | sed 's/^ //; s/ $//'; }
+
+tune_sysctl() {
+  step "sysctl: BBR + fq + буферы (${SPEED_SYSCTL_FILE})"
+  local qdisc="fq" bbr=1 ts bk k want got body line f conflict="" iface root
+  if modprobe sch_fq >/dev/null 2>&1 || [[ -d /sys/module/sch_fq ]] || grep -qw fq /proc/sys/net/core/default_qdisc 2>/dev/null; then
+    qdisc="fq"
+  elif [[ "${DRY_RUN:-0}" -eq 1 ]]; then
+    qdisc="fq"
+  else
+    qdisc="fq_codel"
+    warn "модуль sch_fq недоступен — ставлю default_qdisc=fq_codel"
+  fi
+  if _tune_bbr_available; then
+    ok "tcp_bbr доступен ($(sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null || echo '?'))"
+  else
+    bbr=0
+    warn "tcp_bbr недоступен в этом ядре — BBR не включаю (остальное применяю). Проверьте: sysctl net.ipv4.tcp_available_congestion_control"
+  fi
+  ts="$(date +%Y%m%d-%H%M%S)"
+  bk="${SPEED_TUNE_BACKUP_ROOT}/speed-tune-${ts}"
+  _speed_sysctl_body "# Managed by ${SCRIPT_NAME} ${VERSION} — speed-tune: BBR + ${qdisc} + throughput buffers" "$qdisc" "$bbr"
+  body="$SPEED_SYSCTL_BODY"
+  if [[ "${DRY_RUN:-0}" -eq 1 ]]; then
+    printf '%b[DRY]%b бэкап %s и текущих значений → %s/\n' "${C_YEL}" "${C_RESET}" "$SPEED_SYSCTL_FILE" "$bk"
+    printf '%b[DRY]%b write %s:\n' "${C_YEL}" "${C_RESET}" "$SPEED_SYSCTL_FILE"
+    sed 's/^/      /' <<<"$body"
+    [[ "$bbr" -eq 1 ]] && printf '%b[DRY]%b write %s (tcp_bbr) + modprobe tcp_bbr\n' "${C_YEL}" "${C_RESET}" "$SPEED_MODULES_FILE"
+    printf '%b[DRY]%b sysctl --system, затем вывод фактических значений (sysctl -n)\n' "${C_YEL}" "${C_RESET}"
+    return 0
+  fi
+  local same=0
+  if [[ -f "$SPEED_SYSCTL_FILE" && "$(cat "$SPEED_SYSCTL_FILE" 2>/dev/null)" == "${body%$'\n'}" ]]; then
+    if [[ "$bbr" -eq 0 ]] || grep -qx 'tcp_bbr' "$SPEED_MODULES_FILE" 2>/dev/null; then same=1; fi
+  fi
+  if [[ "$same" -eq 1 ]]; then
+    ok "${SPEED_SYSCTL_FILE} уже содержит нужные значения — файл не меняю (повторно применяю и проверяю)"
+  else
+  mkdir -p "$bk"
+  chmod 700 "$bk" 2>/dev/null || true
+  [[ -e "$SPEED_SYSCTL_FILE" ]] && cp -a "$SPEED_SYSCTL_FILE" "$bk/"
+  [[ -e "$SPEED_MODULES_FILE" ]] && cp -a "$SPEED_MODULES_FILE" "$bk/"
+  : >"$bk/sysctl.before"
+  for k in $SPEED_SYSCTL_KEYS; do
+    printf '%s = %s\n' "$k" "$(sysctl -n "$k" 2>/dev/null || echo '<нет>')" >>"$bk/sysctl.before"
+  done
+  ok "Бэкап: ${bk}/ (прежние значения: sysctl.before${SPEED_SYSCTL_FILE:+, файл ${SPEED_SYSCTL_FILE##*/} если был})"
+  backup_file "$SPEED_SYSCTL_FILE"
+  backup_file "$SPEED_MODULES_FILE"
+  local existed_sysctl=0 existed_mod=0
+  [[ -e "$SPEED_SYSCTL_FILE" ]] && existed_sysctl=1
+  [[ -e "$SPEED_MODULES_FILE" ]] && existed_mod=1
+  write_content "$SPEED_SYSCTL_FILE" "$body"
+  chmod 644 "$SPEED_SYSCTL_FILE" 2>/dev/null || true
+  if [[ "$bbr" -eq 1 ]]; then
+    write_content "$SPEED_MODULES_FILE" "# Managed by ${SCRIPT_NAME} ${VERSION} — BBR после перезагрузки
+tcp_bbr
+"
+    chmod 644 "$SPEED_MODULES_FILE" 2>/dev/null || true
+  elif [[ -e "$SPEED_MODULES_FILE" ]] && grep -q "Managed by ${SCRIPT_NAME}" "$SPEED_MODULES_FILE" 2>/dev/null; then
+    rm -f "$SPEED_MODULES_FILE"
+  fi
+  local rb=""
+  [[ "$existed_sysctl" -eq 0 ]] && rb+="rm -f $(printf '%q' "$SPEED_SYSCTL_FILE")"$'\n'
+  [[ "$existed_mod" -eq 0 && "$bbr" -eq 1 ]] && rb+="rm -f $(printf '%q' "$SPEED_MODULES_FILE")"$'\n'
+  [[ -n "$rb" ]] && _rb_append_block "gorecshit-speed-sysctl" "${rb}sysctl --system >/dev/null 2>&1 || true"
+  fi
+  sysctl --system >/dev/null 2>&1 || true
+  sysctl -p "$SPEED_SYSCTL_FILE" >/dev/null 2>&1 || true
+  # tc: только одиночный root-qdisc (pfifo_fast/fq_codel); mq на многоочередных NIC не трогаем — не режем скорость
+  if [[ "$qdisc" == "fq" ]]; then
+    iface="$(ip -o route show default 2>/dev/null | awk '{print $5; exit}' || true)"
+    if [[ -n "$iface" ]] && command -v tc >/dev/null 2>&1; then
+      root="$(tc qdisc show dev "$iface" 2>/dev/null | awk 'NR==1 {print $2}' || true)"
+      case "$root" in
+        pfifo_fast|fq_codel|pfifo) tc qdisc replace dev "$iface" root fq 2>/dev/null && ok "tc: ${iface} root ${root} → fq" || warn "tc qdisc replace ${iface} не удался (не критично)" ;;
+        fq) log "tc: ${iface} уже root fq" ;;
+        *) log "tc: ${iface} root=${root:-?} — не меняю (fq станет qdisc по умолчанию для новых очередей / после перезагрузки)" ;;
+      esac
+    fi
+  fi
+  echo
+  echo "Применено (sysctl -n), ожидалось из ${SPEED_SYSCTL_FILE}:"
+  local bad=0
+  while IFS= read -r line; do
+    [[ "$line" == *=* && "$line" != \#* ]] || continue
+    k="${line%%=*}"; k="$(_tune_norm "$k")"
+    want="$(_tune_norm "${line#*=}")"
+    got="$(_tune_norm "$(sysctl -n "$k" 2>/dev/null || true)")"
+    if [[ -z "$got" ]]; then
+      printf '  %-44s %s\n' "$k" "— (ключа нет в этом ядре/модуле)"
+    elif [[ "$got" == "$want" ]]; then
+      printf '  %-44s %s\n' "$k" "$got"
+    else
+      printf '  %-44s %s  (ожидалось %s)\n' "$k" "$got" "$want"; bad=1
+    fi
+  done <<<"$body"
+  if [[ "$bbr" -eq 0 ]]; then
+    printf '  %-44s %s\n' "net.ipv4.tcp_congestion_control" "$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo '?') (bbr недоступен)"
+  fi
+  if [[ "$bad" -eq 1 ]]; then
+    for f in /etc/sysctl.conf /etc/sysctl.d/*.conf /usr/lib/sysctl.d/*.conf /run/sysctl.d/*.conf; do
+      [[ -f "$f" && "$f" != "$SPEED_SYSCTL_FILE" ]] || continue
+      for k in net.core.default_qdisc net.ipv4.tcp_congestion_control net.core.rmem_max net.core.wmem_max net.ipv4.tcp_rmem net.ipv4.tcp_wmem net.ipv4.tcp_fastopen net.ipv4.tcp_mtu_probing; do
+        if grep -qE "^[[:space:]]*${k//./\\.}[[:space:]]*=" "$f" 2>/dev/null; then conflict+=" ${f}(${k##*.})"; fi
+      done
+    done
+    warn "часть значений не совпала с файлом.${conflict:+ Те же ключи задают:${conflict}.} Файлы 99-zz-* и /etc/sysctl.conf применяются последними — проверьте порядок."
+  else
+    ok "sysctl применён и сохранится после перезагрузки (${SPEED_SYSCTL_FILE})"
+  fi
+  return 0
+}
+
+_tune_nginx_py() {
+  # _tune_nginx_py DEST — python-разборщик nginx.conf (см. комментарии в файле)
+  cat >"$1" <<'GS_TUNE_PY'
+#!/usr/bin/env python3
+# gorecshit speed-tune: tweak nginx locations that proxy to local Xray (xhttp).
+# usage: nginx_tune.py STAGEDIR MODERN(0|1) PORTS(comma) FILE...
+# Writes STAGEDIR/manifest.tsv ("REALPATH<TAB>STAGEFILE" per changed file); notes on stdout.
+# exit: 0 ok (matches found, maybe no changes), 11 no matching location, 2 parse error
+import os, re, sys
+
+KEEPALIVE = "64"
+WANT = [  # (directive, args-normalized, text)
+    ("proxy_http_version", ["1.1"], "proxy_http_version 1.1;"),
+    ("proxy_buffering", ["off"], "proxy_buffering off;"),
+    ("proxy_request_buffering", ["off"], "proxy_request_buffering off;"),
+    ("proxy_read_timeout", ["300s"], "proxy_read_timeout 300s;"),
+    ("proxy_send_timeout", ["300s"], "proxy_send_timeout 300s;"),
+]
+CONN_TEXT = 'proxy_set_header Connection "";'
+
+
+class Node:
+    __slots__ = ("words", "start", "end", "kids", "bstart", "bend", "parent", "isblock")
+
+    def __init__(self):
+        self.words = []; self.kids = []; self.parent = None
+        self.start = self.end = self.bstart = self.bend = -1
+        self.isblock = False
+
+    @property
+    def name(self):
+        return self.words[0][0] if self.words else ""
+
+    @property
+    def args(self):
+        return [unq(w[0]) for w in self.words[1:]]
+
+
+def unq(s):
+    if len(s) >= 2 and s[0] == s[-1] and s[0] in "\"'":
+        return s[1:-1]
+    return s
+
+
+def tokenize(t):
+    i, n, out = 0, len(t), []
+    while i < n:
+        c = t[i]
+        if c in " \t\r\n":
+            i += 1
+        elif c == "#":
+            while i < n and t[i] != "\n":
+                i += 1
+        elif c in ";{}":
+            out.append((c, i, i + 1)); i += 1
+        else:
+            s = i
+            while i < n:
+                c = t[i]
+                if c in "\"'":
+                    q = c; i += 1
+                    while i < n and t[i] != q:
+                        i += 2 if t[i] == "\\" else 1
+                    i += 1
+                elif c == "$" and i + 1 < n and t[i + 1] == "{":
+                    while i < n and t[i] != "}":
+                        i += 1
+                    i += 1
+                elif c in " \t\r\n;{}" or c == "#" and i == s:
+                    break
+                elif c == "\\":
+                    i += 2
+                else:
+                    i += 1
+            out.append(("w", s, i))
+    return out
+
+
+def parse(text):
+    toks = tokenize(text)
+    root = Node(); root.isblock = True
+    stack = [root]; cur = None
+    for kind, s, e in toks:
+        if kind == "w":
+            if cur is None:
+                cur = Node(); cur.start = s; cur.parent = stack[-1]
+            cur.words.append((text[s:e], s, e))
+        elif kind == ";":
+            if cur is None:
+                continue
+            cur.end = e; stack[-1].kids.append(cur); cur = None
+        elif kind == "{":
+            if cur is None:
+                cur = Node(); cur.start = s; cur.parent = stack[-1]
+            cur.isblock = True; cur.bstart = e
+            stack[-1].kids.append(cur); stack.append(cur); cur = None
+        else:  # }
+            if len(stack) < 2:
+                raise ValueError("лишняя }")
+            b = stack.pop(); b.bend = s; b.end = e
+    if len(stack) != 1 or cur is not None:
+        raise ValueError("несбалансированные скобки или оборванная директива")
+    return root
+
+
+def walk(n):
+    for k in n.kids:
+        yield k
+        if k.isblock:
+            yield from walk(k)
+
+
+def line_start(text, pos):
+    j = text.rfind("\n", 0, pos) + 1
+    return j if text[j:pos].strip() == "" else None
+
+
+def indent_of(text, pos):
+    j = text.rfind("\n", 0, pos) + 1
+    m = re.match(r"[ \t]*", text[j:pos])
+    return m.group(0) if m else ""
+
+
+def del_span(text, n):
+    """span to delete a whole directive (incl. its own line when alone on it)"""
+    s, e = n.start, n.end
+    ls = line_start(text, s)
+    if ls is not None:
+        k = e
+        while k < len(text) and text[k] in " \t\r":
+            k += 1
+        if k >= len(text) or text[k] == "\n":
+            return ls, min(k + 1, len(text))
+    return s, e
+
+
+def main():
+    stage, modern, ports, files = sys.argv[1], sys.argv[2] == "1", sys.argv[3].split(","), sys.argv[4:]
+    ports = [p for p in ports if p]
+    os.makedirs(stage, exist_ok=True)
+    texts, trees = {}, {}
+    for f in files:
+        try:
+            texts[f] = open(f, encoding="utf-8", errors="surrogateescape").read()
+            trees[f] = parse(texts[f])
+        except Exception as ex:  # noqa
+            print("ERROR: %s: не разобрать (%s) — файл пропущен" % (f, ex)); continue
+    files = [f for f in files if f in trees]
+    # global upstreams
+    ups = {}  # name -> (file, node, [servers])
+    for f in files:
+        for n in walk(trees[f]):
+            if n.name == "upstream" and n.isblock and len(n.args) == 1:
+                srv = [k.args[0] for k in n.kids if k.name == "server" and k.args]
+                ups[n.args[0]] = (f, n, srv)
+    names = set(ups)
+    edits = {f: [] for f in files}
+    notes = []
+    created = {}  # (file, port) -> name
+    uptouched = set()
+    found = 0
+    srv_http2 = set()
+
+    def up_match(name, port):
+        u = ups.get(name)
+        return bool(u) and len(u[2]) == 1 and u[2][0] == "127.0.0.1:" + port
+
+    def fix_keepalive(f, un):
+        uf, un_node, _ = ups[un]
+        if (uf, un) in uptouched:
+            return
+        uptouched.add((uf, un))
+        t = texts[uf]
+        ka = [k for k in un_node.kids if k.name == "keepalive"]
+        if len(ka) == 1 and ka[0].args == [KEEPALIVE]:
+            return
+        if ka:
+            first = ka[0]
+            w = first.words[1]
+            edits[uf].append((w[1], w[2], KEEPALIVE))
+            for x in ka[1:]:
+                edits[uf].append(del_span(t, x) + ("",))
+        else:
+            last = un_node.kids[-1]
+            ind = indent_of(t, last.start) or (indent_of(t, un_node.start) + "    ")
+            edits[uf].append((last.end, last.end, "\n%skeepalive %s;" % (ind, KEEPALIVE)))
+        notes.append("upstream %s (%s): keepalive %s" % (un, os.path.basename(uf), KEEPALIVE))
+
+    for f in files:
+        t = texts[f]
+        for loc in [n for n in walk(trees[f]) if n.name == "location" and n.isblock]:
+            pp = [k for k in loc.kids if k.name == "proxy_pass" and len(k.words) == 2]
+            if len(pp) != 1:
+                continue
+            target = unq(pp[0].words[1][0])
+            m = re.match(r"^http://127\.0\.0\.1:(\d+)(/.*)?$", target)
+            mu = re.match(r"^http://([A-Za-z0-9_.-]+)(/.*)?$", target)
+            port = None; upname = None
+            if m and m.group(1) in ports:
+                port = m.group(1)
+            elif mu and not m:
+                for p in ports:
+                    if up_match(mu.group(1), p):
+                        port, upname = p, mu.group(1)
+                        break
+            if port is None:
+                continue
+            found += 1
+            where = "%s: location %s" % (os.path.basename(f), " ".join(loc.args))
+            if any(k.name == "proxy_set_header" and k.args and k.args[0].lower() == "upgrade" for k in loc.kids):
+                notes.append("SKIP %s — есть proxy_set_header Upgrade (WebSocket), Connection \"\" его сломает" % where)
+                continue
+            ind = indent_of(t, pp[0].start)
+            # --- upstream
+            if upname is None:
+                srv = loc.parent
+                while srv is not None and srv.name != "server":
+                    srv = srv.parent
+                upname = None
+                for (cf, cp), cn in created.items():
+                    if cf == f and cp == port:
+                        upname = cn
+                if upname is None:
+                    for nm, (uf, _, _) in ups.items():
+                        if uf == f and up_match(nm, port):
+                            upname = nm; break
+                if upname is None:
+                    base = "gorecshit_xray" if port == "10000" else "gorecshit_xray_" + port
+                    nm, i = base, 1
+                    while nm in names:
+                        i += 1; nm = "%s_%d" % (base, i)
+                    upname = nm; names.add(nm); created[(f, port)] = nm
+                    anchor = srv if srv is not None else loc
+                    ls = line_start(t, anchor.start)
+                    pos = anchor.start if ls is None else ls
+                    sind = indent_of(t, anchor.start)
+                    blk = "%supstream %s {\n%s    server 127.0.0.1:%s;\n%s    keepalive %s;\n%s}\n\n" % (
+                        sind, nm, sind, port, sind, KEEPALIVE, sind)
+                    if ls is None:
+                        blk = "upstream %s { server 127.0.0.1:%s; keepalive %s; }\n" % (nm, port, KEEPALIVE)
+                    edits[f].append((pos, pos, blk))
+                    notes.append("%s: создан upstream %s → 127.0.0.1:%s (keepalive %s)" % (os.path.basename(f), nm, port, KEEPALIVE))
+                suffix = (m.group(2) or "") if m else ""
+                w = pp[0].words[1]
+                edits[f].append((w[1], w[2], "http://%s%s" % (upname, suffix)))
+                notes.append("%s: proxy_pass → http://%s%s" % (where, upname, suffix))
+            else:
+                fix_keepalive(f, upname)
+            # --- directives in location
+            adds = []
+            for name, want, text in WANT:
+                cur = [k for k in loc.kids if k.name == name]
+                if len(cur) == 1 and cur[0].args == want:
+                    continue
+                if cur:
+                    w = cur[0].words[1]
+                    edits[f].append((w[1], cur[0].end - 1, want[0]))
+                    for x in cur[1:]:
+                        edits[f].append(del_span(t, x) + ("",))
+                else:
+                    adds.append(text)
+                notes.append("%s: %s" % (where, text))
+            cur = [k for k in loc.kids if k.name == "proxy_set_header" and k.args and k.args[0].lower() == "connection"]
+            if not (len(cur) == 1 and cur[0].args == ["Connection", ""]):
+                if cur:
+                    c0 = cur[0]
+                    edits[f].append((c0.start, c0.end, CONN_TEXT))
+                    for x in cur[1:]:
+                        edits[f].append(del_span(t, x) + ("",))
+                else:
+                    adds.append(CONN_TEXT)
+                notes.append("%s: %s" % (where, CONN_TEXT))
+            if adds:
+                pos = pp[0].end
+                edits[f].append((pos, pos, "".join("\n%s%s" % (ind, a) for a in adds)))
+            # --- http2 on the 443 ssl listeners of the enclosing server
+            srv = loc.parent
+            while srv is not None and srv.name != "server":
+                srv = srv.parent
+            if srv is not None and id(srv) not in srv_http2:
+                srv_http2.add(id(srv))
+                ls_ = [k for k in srv.kids if k.name == "listen" and k.args
+                       and re.search(r"(^|:)443$", k.args[0]) and "ssl" in k.args and "quic" not in k.args]
+                has_on = any(k.name == "http2" and k.args and k.args[0] == "on" for k in srv.kids)
+                if ls_ and not has_on and not any("http2" in k.args for k in ls_):
+                    if modern:
+                        last = ls_[-1]
+                        edits[f].append((last.end, last.end, "\n%shttp2 on;" % indent_of(t, last.start)))
+                        notes.append("%s: http2 on;" % where)
+                    else:
+                        for k in ls_:
+                            edits[f].append((k.end - 1, k.end - 1, " http2"))
+                        notes.append("%s: listen 443 ssl http2" % where)
+    if not found:
+        print("NONE")
+        return 11
+    man = open(os.path.join(stage, "manifest.tsv"), "w")
+    for i, f in enumerate(files):
+        es = sorted(edits[f], key=lambda x: (x[0], x[1]), reverse=True)
+        if not es:
+            continue
+        t = texts[f]
+        prev = None
+        for s, e, r in es:
+            if prev is not None and e > prev:
+                print("ERROR: %s: пересекающиеся правки — файл пропущен" % f); t = None; break
+            t = t[:s] + r + t[e:]
+            prev = s
+        if t is None or t == texts[f]:
+            continue
+        try:
+            parse(t)
+        except Exception as ex:  # noqa
+            print("ERROR: %s: результат не разбирается (%s) — файл пропущен" % (f, ex)); continue
+        sf = os.path.join(stage, "f%d" % i)
+        open(sf, "w", encoding="utf-8", errors="surrogateescape").write(t)
+        man.write("%s\t%s\n" % (f, sf))
+    man.close()
+    for n_ in notes:
+        print("NOTE: " + n_)
+    print("FOUND: %d" % found)
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Exception as ex:  # noqa
+        print("ERROR: %s" % ex)
+        sys.exit(2)
+GS_TUNE_PY
+}
+
+tune_nginx() {
+  step "nginx → Xray (xhttp): ускорение проксирования"
+  local etc="$SPEED_NGINX_ETC" f real stage py out rc=0 tports="" modern=0 p st
+  local -a cands=() files=() chg_real=() chg_stage=() chg_bak=()
+  if ! command -v nginx >/dev/null 2>&1; then log "nginx не установлен — часть nginx пропущена"; return 0; fi
+  if ! command -v python3 >/dev/null 2>&1; then warn "нужен python3 для разбора конфигов nginx — часть nginx пропущена"; return 0; fi
+  [[ -d "$etc" ]] || { log "${etc} не найден — часть nginx пропущена"; return 0; }
+  tports="10000"
+  [[ -n "${XH_PORT_SET:-}" ]] && tports="${XH_PORT}"
+  for st in "$XH_STATE_DIR"/xhttp-*.env; do
+    [[ -f "$st" ]] || continue
+    p="$(_xh_state_get "$st" XH_PORT)"
+    [[ "$p" =~ ^[0-9]+$ && ",${tports}," != *",${p},"* ]] && tports+=",${p}"
+  done
+  cands=("$etc/nginx.conf" "$etc"/conf.d/*.conf "$etc"/sites-enabled/*)
+  for f in "${cands[@]}"; do
+    [[ -e "$f" ]] || continue
+    real="$(readlink -f "$f" 2>/dev/null || printf '%s' "$f")"
+    [[ -f "$real" ]] || continue
+    case " ${files[*]-} " in *" ${real} "*) continue ;; esac
+    files+=("$real")
+  done
+  [[ ${#files[@]} -gt 0 ]] || { log "конфигов nginx не найдено — пропускаю"; return 0; }
+  _site_nginx_ge_1251 && modern=1
+  stage="$(mktemp -d /var/tmp/gorecshit-tune.XXXXXX 2>/dev/null || mktemp -d)"
+  py="${stage}/nginx_tune.py"
+  out="${stage}/out.txt"
+  _tune_nginx_py "$py"
+  python3 "$py" "${stage}/st" "$modern" "$tports" "${files[@]}" >"$out" 2>&1 || rc=$?
+  if [[ "$rc" -eq 11 ]]; then
+    log "location с proxy_pass на 127.0.0.1:${tports//,/ или :} не найден (conf.d, sites-enabled, nginx.conf) — часть nginx пропущена"
+    rm -rf -- "$stage"; return 0
+  elif [[ "$rc" -ne 0 ]]; then
+    warn "разбор конфигов nginx не удался (код ${rc}): $(head -c 300 "$out" | tr '\n' ' ') — nginx не трогаю"
+    rm -rf -- "$stage"; return 0
+  fi
+  local line
+  while IFS= read -r line; do
+    case "$line" in
+      ERROR:*|"NOTE: SKIP"*) warn "${line#NOTE: }" ;;
+      NOTE:*) log "${line#NOTE: }" ;;
+    esac
+  done <"$out"
+  if [[ ! -s "${stage}/st/manifest.tsv" ]]; then
+    ok "nginx уже настроен (upstream keepalive, буферы, таймауты, http2) — ничего не меняю"
+    rm -rf -- "$stage"; return 0
+  fi
+  while IFS=$'\t' read -r real f; do
+    [[ -n "$real" ]] || continue
+    chg_real+=("$real"); chg_stage+=("$f")
+  done <"${stage}/st/manifest.tsv"
+  if [[ "${DRY_RUN:-0}" -eq 1 ]]; then
+    local i
+    for i in "${!chg_real[@]}"; do
+      printf '%b[DRY]%b %s будет изменён (бэкап → %s/), diff:\n' "${C_YEL}" "${C_RESET}" "${chg_real[$i]}" "$XH_BACKUP_DIR"
+      diff -u "${chg_real[$i]}" "${chg_stage[$i]}" | tail -n +3 | sed 's/^/      /' || true
+    done
+    printf '%b[DRY]%b nginx -t → reload; при ошибке откат из бэкапа\n' "${C_YEL}" "${C_RESET}"
+    rm -rf -- "$stage"; return 0
+  fi
+  if ! nginx -t >/dev/null 2>&1; then
+    warn "nginx -t не проходит ещё ДО правок — nginx не трогаю. Исправьте конфиг: nginx -t"
+    nginx -t 2>&1 | tail -5 >&2 || true
+    rm -rf -- "$stage"; return 0
+  fi
+  local i tmp bak
+  for i in "${!chg_real[@]}"; do
+    real="${chg_real[$i]}"
+    bak="$(_xh_backup_conf "$real" "$(basename "$real" .conf)")"
+    chg_bak+=("$bak")
+    backup_file "$real"
+    tmp="$(dirname "$real")/.${real##*/}.tune.$$"
+    cp -p "$real" "$tmp"
+    cat "${chg_stage[$i]}" >"$tmp"
+    mv -f "$tmp" "$real"
+  done
+  if ! nginx -t >/dev/null 2>&1; then
+    err "nginx -t не прошёл после правок — возвращаю прежние конфиги:"
+    nginx -t 2>&1 | tail -6 >&2 || true
+    for i in "${!chg_real[@]}"; do cp -a "${chg_bak[$i]}" "${chg_real[$i]}"; done
+    if nginx -t >/dev/null 2>&1; then ok "откат выполнен, nginx -t OK"; else err "после отката nginx -t всё ещё не проходит — проверьте вручную"; fi
+    rm -rf -- "$stage"; return 1
+  fi
+  if ! _xh_nginx_reload; then
+    err "nginx не перезагрузился — возвращаю прежние конфиги (journalctl -u nginx)"
+    for i in "${!chg_real[@]}"; do cp -a "${chg_bak[$i]}" "${chg_real[$i]}"; done
+    if nginx -t >/dev/null 2>&1; then _xh_nginx_reload >/dev/null 2>&1 || true; fi
+    rm -rf -- "$stage"; return 1
+  fi
+  for i in "${!chg_real[@]}"; do ok "nginx: ${chg_real[$i]} обновлён (бэкап ${chg_bak[$i]:-—})"; done
+  _rb_append_block "gorecshit-speed-nginx" 'nginx -t >/dev/null 2>&1 && systemctl reload nginx 2>/dev/null || true'
+  rm -rf -- "$stage"
+  return 0
+}
+
+run_speed_tune() {
+  local part="${SPEED_TUNE_PART:-all}" ans="" rc=0
+  step "Ускорение ноды (--speed-tune): ${part}"
+  echo "Что делается: sysctl (BBR + fq + буферы 64 МБ, переживает перезагрузку) и nginx → Xray для xhttp"
+  echo "(upstream keepalive 64, без буферизации, HTTP/1.1, Connection \"\", таймауты 300s, http2). Xray и параметры xhttp не меняются."
+  if [[ "${DRY_RUN:-0}" -eq 0 ]]; then
+    if [[ "$(id -u)" -ne 0 ]]; then err "Нужен root: sudo gorecshit --speed-tune"; return 1; fi
+    if [[ "${CLI_ASSUME_YES:-0}" -eq 0 ]]; then
+      if _tty_usable; then
+        prompt_user "Применить? Бэкапы в ${SPEED_TUNE_BACKUP_ROOT}/ [y/N] " ans
+        [[ "$ans" =~ ^[YyДд]$ ]] || { warn "Отменено"; return 1; }
+      else
+        err "Нет терминала для вопроса: запустите в TTY, добавьте --yes или --dry-run"
+        return 1
+      fi
+    fi
+    preflight
+    write_rollback_script
+  fi
+  if [[ "$part" == all || "$part" == sysctl ]]; then tune_sysctl || rc=1; fi
+  if [[ "$part" == all || "$part" == nginx ]]; then tune_nginx || rc=1; fi
+  if [[ "$rc" -eq 0 ]]; then
+    [[ "${DRY_RUN:-0}" -eq 1 ]] || ok "Готово. Откат запуска: $(rollback_hint_cmd)  (бэкапы sysctl: ${SPEED_TUNE_BACKUP_ROOT}/speed-tune-*, nginx: ${XH_BACKUP_DIR}/)"
+  fi
+  return "$rc"
+}
+
+speed_tune_menu() {
+  local a="" old="${DRY_RUN:-0}" rc=0
+  echo
+  echo "  1) 📋 Показать план (ничего не меняет, --speed-tune --dry-run)"
+  echo "  2) 🚀 Применить всё: sysctl + nginx"
+  echo "  3) ⚙️  Только sysctl (BBR, fq, буферы)"
+  echo "  4) 🌐 Только nginx для xhttp"
+  echo "  0) ← Назад"
+  prompt_user 'Пункт [0-4]: ' a
+  case "$a" in
+    1) DRY_RUN=1; SPEED_TUNE_PART=all; run_speed_tune || rc=1; DRY_RUN="$old" ;;
+    2) SPEED_TUNE_PART=all; run_speed_tune || rc=1 ;;
+    3) SPEED_TUNE_PART=sysctl; run_speed_tune || rc=1 ;;
+    4) SPEED_TUNE_PART=nginx; run_speed_tune || rc=1 ;;
+    *) return 0 ;;
+  esac
+  SPEED_TUNE_PART=all
+  return "$rc"
+}
+
 # ---------- v2.9.0: меню 11 ----------
 
 anti_detect_menu() {
@@ -13272,8 +14395,9 @@ anti_detect_menu() {
     echo "  18) 🐤 Канарейка (ставить на РФ-VPS): добавить ноду / включить / выключить / проверить"
     echo "  19) 🧳 Запасной комплект для замены ноды (--spare-export)"
     echo "  20) 🎲 Идеи домена + уникальная тема/сид для новой ноды (--suggest-domains)"
+    echo "  21) 🚀 Ускорение ноды: BBR/sysctl + nginx для xhttp (--speed-tune, есть план без изменений)"
     echo "  0) ← Назад"
-    prompt_user 'Пункт [0-20]: ' c
+    prompt_user 'Пункт [0-21]: ' c
     case "$c" in
       1) run_find_sni || true ;;
       2) site_refresh_content || true ;;
@@ -13304,6 +14428,7 @@ anti_detect_menu() {
           esac ;;
       19) spare_export "" || true ;;
       20) suggest_unique_site || true ;;
+      21) speed_tune_menu || true ;;
       0|q|Q|"") return 0 ;;
       *) warn "Неизвестный пункт: $c" ;;
     esac
@@ -13326,6 +14451,7 @@ run_hardening() {
   configure_stealth
   configure_decoy_web
   configure_site || warn "Сайт-маскировка не установлена (остальная защита применена) — повтор: gorecshit --site-domain <домен>"
+  [[ "${SITE_STRICT_FAIL:-0}" -eq 1 ]] && warn "Сайт-маскировка: строгая самопроверка TLS 1.3 / HTTP/2 не пройдена (см. выше) — gorecshit --audit"
   configure_hostname_tz
   configure_docker_journal
   maybe_apply_docker_daemon_restart
@@ -13369,6 +14495,8 @@ main() {
   if [[ "$DO_XHTTP_NGINX" -eq 1 ]]; then run_xhttp_nginx_only || exit 1; exit 0; fi
   if [[ "$DO_XHTTP_SITE" -eq 1 ]]; then xhttp_site_switch || exit 1; exit 0; fi
   if [[ "$DO_XHTTP_JSON" -eq 1 ]]; then xhttp_show_json || exit 1; exit 0; fi
+  # v2.11.0 ускорение ноды (sysctl + nginx → Xray)
+  if [[ "$DO_SPEED_TUNE" -eq 1 ]]; then run_speed_tune || exit 1; exit 0; fi
 
   # v2.9.0 one-shot инструменты (до миграций: ничего лишнего на живой ноде не запускают)
   if [[ "$DO_FIND_SNI" -eq 1 ]]; then run_find_sni; exit $?; fi

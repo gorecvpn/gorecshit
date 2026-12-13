@@ -2,7 +2,7 @@
 
 Однокомандное hardening-окружение для **нод Remnawave** (Debian 11+ / Ubuntu 20.04+).
 
-**Версия: 2.10.5**
+**Версия: 2.11.0**
 
 📍 **[Карта: как вычисляют VPN-ноду и что закрывает gorecshit](docs/detection-vectors.md)** — активное зондирование, DPI, Shodan/Censys, порты, IPv6, PTR, abuse и т.д.
 
@@ -51,7 +51,7 @@
   13) 🚄 VLESS XHTTP через nginx + TLS (без CDN, как «🇹🇷 Turkey»)
 ────────────────────────────────────────
   0) 🚪 Выход
-CLI: gorecshit [--status|--update|--audit|--speedtest|--xhttp-nginx|--stealth|--site-domain D|--yes|--modules …]
+CLI: gorecshit [--status|--update|--audit|--speedtest|--speed-tune|--xhttp-nginx|--stealth|--site-domain D|--yes|--modules …]
 Выберите пункт [0-13]:
 ```
 
@@ -247,6 +247,34 @@ sudo gorecshit --stealth
 
 ## Changelog
 
+### v2.11.0 — ускорение ноды: BBR/sysctl и nginx для xhttp (меню 11 → 21, `--speed-tune`)
+
+- **Порт REALITY для клиентов (меню 10):** при установке сайта-маскировки скрипт спрашивает «Порт REALITY для клиентов (Enter = 443)» (или сохранённое значение); флаг `--reality-port N` для запуска без вопросов. Порт 1–65535, кроме 80 и локального `--site-port`; если порт занят не Xray (в том числе только на 127.0.0.1, например XHTTP из меню 13) — предупреждение. Порт открывается в UFW (`gorecshit-reality`, при смене порта прежнее правило убирается, откат учтён), сохраняется в `site.env` как `SITE_REALITY_PORT` и подставляется в подсказку для панели: порт inbound REALITY, готовый JSON inbound и порт хоста. Аудит (меню 8) проверяет сертификат снаружи на этом порту. Домен из `serverNames` должен указывать напрямую на IP ноды (Cloudflare — серое облако).
+- **Меню 10 — проверка DNS через публичные резолверы:** в дополнение к обычной проверке A/AAAA домен проверяется через DoH `https://cloudflare-dns.com/dns-query` и `https://dns.google/resolve` (JSON). На обоих домен должен указывать на IP ноды. Если адрес принадлежит прокси Cloudflare, выводится ошибка с советом переключить запись на «DNS only» (серое облако). Если DoH недоступен — предупреждение, остаётся обычная проверка (установка не прерывается).
+- **Меню 10 — сертификат:** новые сертификаты выпускаются с ключом ECDSA (`certbot --key-type ecdsa`); у уже выпущенных сертификатов тип ключа не меняется. Если Let's Encrypt отказал из-за лимита или недоступности CA (но не из-за ошибки проверки домена), сертификат выпускает ZeroSSL через acme.sh 3.1.7 (закреплённая версия, проверка sha256, `/var/lib/gorecshit/acme`). Аккаунт ZeroSSL не нужен: acme.sh сам получает EAB по почте, а certbot для ZeroSSL требует EAB из аккаунта. Продление — `gorecshit-acme-renew.timer`, после продления reload nginx. Флаг `--site-ca auto|letsencrypt|zerossl`.
+- **Меню 10 — строгая самопроверка:** в конце установки локальный сайт проверяется на TLS 1.3 (`openssl s_client -tls1_3` с SNI; при proxy_protocol — curl с `--haproxy-protocol`) и HTTP/2 с валидным сертификатом (`curl --http2 --resolve`). При ошибке выводится ERR с подсказками, код выхода 1 (сайт остаётся установленным). Та же проверка TLS 1.3/HTTP/2 добавлена в аудит раздела «Сайт-маскировка».
+
+Новый пункт **21** в меню 11 («Защита от обнаружения») и флаг `--speed-tune [all|sysctl|nginx]`. В меню есть «показать план» (ничего не меняет, то же, что `--speed-tune --dry-run`), «применить всё», «только sysctl», «только nginx».
+
+**sysctl** (`/etc/sysctl.d/99-zz-bbr.conf`; имя `99-zz-*` применяется последним и перекрывает прежние файлы, в том числе созданные gorecshit):
+- `net.core.default_qdisc = fq`, `net.ipv4.tcp_congestion_control = bbr`; `tcp_bbr` добавляется в `/etc/modules-load.d/gorecshit-bbr.conf`.
+- Буферы как в `speed-tune.sh`: `rmem_max`/`wmem_max` = 67108864, `rmem_default`/`wmem_default` = 1048576, `tcp_rmem`/`tcp_wmem` = `4096 131072 67108864`, `somaxconn` = 4096, `netdev_max_backlog` = 16384, `tcp_slow_start_after_idle` = 0, `tcp_notsent_lowat` = 16384, `fs.file-max` = 2097152, `nf_conntrack_max` = 1048576.
+- Добавлено: `tcp_mtu_probing = 1`, `tcp_fastopen = 3`.
+- Если в ядре нет `tcp_bbr` — предупреждение, BBR не включается, остальное применяется. Если нет `sch_fq` — `fq_codel` с предупреждением.
+- Перед изменением: бэкап старого файла и текущих значений в `/var/lib/gorecshit/speed-tune-<дата>/` (`sysctl.before`). Повторный запуск идемпотентен (файл не переписывается, если уже совпадает). В конце печатаются фактические значения (`sysctl -n`); если что-то не совпало — подсказка, какие файлы задают те же ключи.
+- `tc qdisc` на живом интерфейсе меняется на `fq` только если там одиночный `pfifo_fast`/`fq_codel`/`pfifo`; `mq` (многоочередные сетевые карты) не трогается — скорость не режется.
+
+**nginx для xhttp** (только если nginx установлен и в `conf.d`, `sites-enabled` или `nginx.conf` есть `location` с `proxy_pass` на `127.0.0.1:10000` — в том числе созданный вручную; иначе пропуск с сообщением):
+- В `location`: `proxy_http_version 1.1`, `proxy_buffering off`, `proxy_request_buffering off`, `proxy_set_header Connection ""`, `proxy_read_timeout 300s`, `proxy_send_timeout 300s`. Прежние значения заменяются, дублей нет.
+- Прямой `proxy_pass http://127.0.0.1:10000` переводится на `upstream gorecshit_xray { server 127.0.0.1:10000; keepalive 64; }`; если upstream уже есть — ему добавляется или обновляется `keepalive 64`.
+- HTTP/2 на 443: `http2 on;` для nginx ≥ 1.25.1, иначе `listen 443 ssl http2`.
+- `location` с `proxy_set_header Upgrade` (WebSocket) пропускается: `Connection ""` его сломал бы.
+- Бэкап в `/var/lib/gorecshit/xhttp-backups/`, `nginx -t`, при ошибке откат и повторный `nginx -t`, при успехе reload. Если `nginx -t` не проходит ещё до правок — nginx не трогается.
+- Шаблон режима 13 (`--xhttp-nginx`) теперь сразу содержит те же директивы, поэтому новые установки уже ускорены (таймауты 300s вместо 3600s).
+- Xray и параметры xhttp (`packet-up`, `GET`, `X-Data`, `8000`, `xmux` и т. д.) не меняются. Панель Remnawave не трогается.
+
+Откат: бэкапы в `/var/lib/gorecshit/` и `gorecshit --rollback` (удаляет созданные файлы sysctl, возвращает nginx).
+
 ### v2.10.5 — установка Ookla Speedtest CLI ложно падала на «нет бинарника»
 
 Официальный tgz с `install.speedtest.net` содержит файл `speedtest`, но проверка была `tar -tzf … | grep -qx speedtest` при `set -o pipefail`. `grep -q` закрывал трубу после первого совпадения, `tar` получал SIGPIPE (код 141), и скрипт писал «В архиве нет бинарника speedtest», хотя архив был в порядке, затем продолжал замер через curl.
@@ -344,6 +372,7 @@ sudo gorecshit --speedtest full --speedtest-server 12345
 - Домены с vpn/proxy/xray/… для новых сайтов **блокируются** (обход: `--site-allow-vpn-word`); уже установленный сайт не ломается.
 - `--site-refresh` / `--site-alive [on|off]`: новости `/news/`, `lastmod` в sitemap.xml, `rss.xml`; шаг `--site-news-days N` (таймер по умолчанию — 3 дня). Ежедневный таймер в случайное время, nginx не трогается.
 - `--suggest-domains`: нейтральные имена + случайные тема и сид, чтобы сайты нод не повторяли один шаблон.
+- `--speed-tune [all|sysctl|nginx]` (меню 11 → 21): ускорение ноды — BBR/fq/буферы в `/etc/sysctl.d/99-zz-bbr.conf` и nginx для xhttp (upstream keepalive, без буферизации, http2). `--dry-run` показывает план. Подробности — в changelog v2.11.0.
 
 **Опционально (по умолчанию выключено)**
 - `--web-profile on|off` — «обычный сайт»: ping отвечает (≤5/с), закрытые TCP-порты → RST (≤50/с). Через before/after.rules UFW, только IPv4, с бэкапом.
@@ -604,6 +633,8 @@ sudo bash install.sh --panel-ip X.X.X.X --modules ufw,blocklist,hide_ports,anti_
 | `--decoy-web` | Декой `:80 → 301 https` через существующий nginx (только если безопасно). |
 | `--site-domain D` | Сайт-маскировка: поддомен + Let's Encrypt + сайт для REALITY self-steal. Без `--panel-ip` запускает только этот модуль. |
 | `--site-email E` / `--site-theme T` / `--site-mode M` / `--site-port N` / `--site-listen IP` | Почта для LE; шаблон `random` (по умолчанию) или имя из 12 (`it`, `architect`, `bakery`, `bike`, `accounting`, `lingua`, `florist`, `furniture`, `travel`…); режим `auto\|selfsteal\|public`; локальный порт (9443); адрес (127.0.0.1). |
+| `--reality-port N` | Публичный порт inbound REALITY для клиентов (меню 10; по умолчанию 443 или сохранённый в `site.env`). Открывается в UFW, попадает в подсказку для панели и в аудит. |
+| `--site-ca C` | Меню 10: `auto` (по умолчанию: Let's Encrypt, при лимите/недоступности — ZeroSSL через acme.sh), `letsencrypt` (без запасного варианта), `zerossl`. |
 | `--site-proxy-protocol` / `--site-close-80` / `--site-seed S` / `--site-regen` / `--site-skip-dns-check` | PROXY protocol (`xver 1`); закрыть 80 после выпуска; воспроизводимый сайт по сиду; новый случайный сайт при повторном запуске; без проверки DNS. |
 | `--tcp-timestamps-off` | **Устарел (v2.9.0)**: игнорируется с предупреждением. Вернуть timestamps=1 — меню 9 / `--stealth`. |
 | `--ipv6-off` | Опционально отключить IPv6 (по умолчанию IPv6 **остаётся**). |
@@ -616,6 +647,7 @@ sudo bash install.sh --panel-ip X.X.X.X --modules ufw,blocklist,hide_ports,anti_
 | `--audit` | Доступность из РФ (check-host) + Shodan InternetDB + порты v4/v6 + активный зонд REALITY + мелкие признаки (read-only). |
 | `--speedtest [quick\|full]` | Тест скорости интернета на сервере (↓/↑/пинг). Ookla CLI, если есть; иначе предложение установить официальный бинарник (нужны согласие или `--yes`) либо curl к Cloudflare/Hetzner/OVH/Selectel. Xray не трогает. |
 | `--speedtest-server ID` | Числовой ID сервера Ookla (вместе с `--speedtest`). |
+| `--speed-tune [all\|sysctl\|nginx]` | Ускорение ноды (меню 11 → пункт 21): sysctl (`/etc/sysctl.d/99-zz-bbr.conf`: BBR, fq, буферы 64 МБ, `tcp_mtu_probing=1`, `tcp_fastopen=3`) и nginx для xhttp (upstream `keepalive 64`, без буферизации, `Connection ""`, таймауты 300s, http2). С `--dry-run` — только план. Нужен root и `--yes` (или TTY). Бэкапы: `/var/lib/gorecshit/`. Xray, Remnawave и параметры xhttp не меняются. |
 | `--xhttp-nginx` | VLESS XHTTP через nginx + TLS без CDN (меню 13): в интерактиве всегда спрашивает домен (Enter = сохранённый) → проверка A-записи → nginx (nginx.org) + certbot → Let's Encrypt → `/etc/nginx/conf.d/ДОМЕН.conf` → JSON для панели. Cloudflare только серое облако. |
 | `--xhttp-domain D` | Домен для XHTTP (IP не принимается). Обязателен с `--yes`. |
 | `--xhttp-path P` | Path XHTTP (по умолчанию `/xh`), должен совпадать в nginx, профиле и хосте. |
