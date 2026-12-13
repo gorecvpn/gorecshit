@@ -95,6 +95,10 @@ SITE_PORT_SET=""; SITE_LISTEN_SET=""; SITE_PP_SET=""
 SITE_REALITY_PORT=443    # --reality-port: public port of the REALITY inbound (Xray, clients connect here)
 SITE_REALITY_PORT_SET=""
 SITE_UFW_REALITY=""      # port opened in UFW by the site module for REALITY (comment gorecshit-reality)
+SITE_CA="auto"           # --site-ca: auto|letsencrypt|zerossl
+SITE_CERT_CA=""          # CA of the installed site cert (letsencrypt|zerossl), saved in site.env
+SITE_ACME_HOME="/var/lib/gorecshit/acme"   # pinned acme.sh for the ZeroSSL fallback
+SITE_STRICT_FAIL=0       # final TLS 1.3 / HTTP/2 self-check failed
 SITE_NET_HOST=2
 SITE_DEFAULT80=1
 SITE_GEN_THEME=""
@@ -369,6 +373,8 @@ Options:
   --site-port N              Local TLS port for REALITY target (default 9443)
   --reality-port N           Public port of the REALITY inbound in the panel (Xray; default 443,
                              or the value saved in site.env). Menu 10 asks for it interactively
+  --site-ca C                Menu 10 certificate: auto (default: Let's Encrypt, on rate limit / CA
+                             down -> ZeroSSL via pinned acme.sh) | letsencrypt (no fallback) | zerossl
   --site-listen IP           Local listen address (default 127.0.0.1; docker0 IP if remnanode not host-net)
   --site-proxy-protocol      nginx expects PROXY protocol on the local port (set xver=1 in panel)
   --site-close-80            Close 80/tcp after issuing; certbot opens it briefly on renewal
@@ -801,6 +807,10 @@ parse_args() {
       --site-mode) SITE_MODE="${2:-auto}"; shift 2 ;;
       --site-port) SITE_PORT="${2:-}"; SITE_PORT_SET=1; shift 2 ;;
       --reality-port) SITE_REALITY_PORT="${2:-}"; SITE_REALITY_PORT_SET=1; shift 2 ;;
+      --site-ca)
+        SITE_CA="${2:-auto}"
+        case "$SITE_CA" in auto|letsencrypt|zerossl) ;; *) err "--site-ca: auto|letsencrypt|zerossl"; exit 2 ;; esac
+        shift 2 ;;
       --site-listen) SITE_LISTEN="${2:-}"; SITE_LISTEN_SET=1; shift 2 ;;
       --site-proxy-protocol) SITE_PP=1; SITE_PP_SET=1; shift ;;
       --site-close-80) SITE_CLOSE80=1; shift ;;
@@ -10301,6 +10311,7 @@ _site_load_state() {
       SITE_PORT) [[ -n "$SITE_PORT_SET" ]] || SITE_PORT="$v" ;;
       SITE_REALITY_PORT) [[ -n "$SITE_REALITY_PORT_SET" || ! "$v" =~ ^[0-9]+$ ]] || SITE_REALITY_PORT="$v" ;;
       SITE_UFW_REALITY) [[ "$v" =~ ^[0-9]+$ ]] && SITE_UFW_REALITY="$v" ;;
+      SITE_CERT_CA) SITE_CERT_CA="$v" ;;
       SITE_LISTEN) [[ -n "$SITE_LISTEN_SET" ]] || SITE_LISTEN="$v" ;;
       SITE_PP) [[ -n "$SITE_PP_SET" ]] || SITE_PP="$v" ;;
       SITE_ROOT) SITE_ROOT="$v" ;;
@@ -10467,6 +10478,94 @@ _site_check_dns() {
   fi
   [[ "$bad" -eq 0 ]] || return 1
   ok "DNS: ${d} → ${pub4}${aaaa:+ / ${aaaa//$'\n'/ }}"
+}
+
+_site_doh_query() {
+  # _site_doh_query URL — JSON DoH-ответ; rc 1 — резолвер недоступен / ответ не JSON DNS
+  local out
+  out="$(curl -fsS --connect-timeout 4 --max-time 8 -H 'accept: application/dns-json' "$1" 2>/dev/null || true)"
+  [[ "$out" == *'"Status"'* ]] || return 1
+  printf '%s' "$out"
+}
+
+_site_doh_answers() {
+  # _site_doh_answers JSON 1|28 — адреса A (1) или AAAA (28) из Answer, по одному на строку
+  grep -oE "\"type\": ?$2,[^}]*\"data\": ?\"[0-9a-fA-F:.]+\"" <<<"$1" \
+    | sed -E 's/.*"data": ?"([^"]+)"$/\1/' || true
+}
+
+_site_check_dns_public() {
+  # _site_check_dns_public DOMAIN PUB4 PUB6 — A/AAAA через публичные DoH Cloudflare и Google (оба), дополнительно к _site_check_dns.
+  # rc 0 — ок или проверка пропущена (DoH недоступен → WARN); rc 1 — домен не указывает на ноду
+  local d="$1" pub4="$2" pub6="$3" name url json st a aaaa ip cname bad=0 checked=0 unreachable=""
+  for url in "https://cloudflare-dns.com/dns-query?name=${d}&type=A" "https://dns.google/resolve?name=${d}&type=A"; do
+    if [[ "$url" == *dns.google* ]]; then name="Google (dns.google)"; else name="Cloudflare (cloudflare-dns.com)"; fi
+    if ! json="$(_site_doh_query "$url")"; then
+      unreachable+="${unreachable:+, }${name%% *}"
+      continue
+    fi
+    st="$(grep -oE '"Status": ?[0-9]+' <<<"$json" | grep -oE '[0-9]+$' | head -1 || true)"
+    if [[ "$st" == 3 ]]; then
+      err "${name}: домен ${d} не существует (NXDOMAIN). Проверьте имя и зону DNS."
+      bad=1; checked=$((checked + 1)); continue
+    elif [[ "$st" != 0 ]]; then
+      unreachable+="${unreachable:+, }${name%% *}"
+      continue
+    fi
+    checked=$((checked + 1))
+    a="$(_site_doh_answers "$json" 1)"
+    # CNAME без A в ответе — спрашиваем A у цели
+    if [[ -z "$a" ]]; then
+      cname="$(grep -oE '"type": ?5,[^}]*"data": ?"[^"]+"' <<<"$json" | sed -E 's/.*"data": ?"([^"]+)"$/\1/; s/\.$//' | tail -1 || true)"
+      if [[ -n "$cname" ]]; then
+        if [[ "$url" == *dns.google* ]]; then
+          json="$(_site_doh_query "https://dns.google/resolve?name=${cname}&type=A" || true)"
+        else
+          json="$(_site_doh_query "https://cloudflare-dns.com/dns-query?name=${cname}&type=A" || true)"
+        fi
+        a="$(_site_doh_answers "$json" 1)"
+      fi
+    fi
+    if [[ "$url" == *dns.google* ]]; then
+      json="$(_site_doh_query "https://dns.google/resolve?name=${d}&type=AAAA" || true)"
+    else
+      json="$(_site_doh_query "https://cloudflare-dns.com/dns-query?name=${d}&type=AAAA" || true)"
+    fi
+    aaaa="$(_site_doh_answers "$json" 28)"
+    if [[ -z "$a" && -z "$aaaa" ]]; then
+      err "${name}: у ${d} нет A/AAAA. Создайте A-запись ${d} → ${pub4:-<IP ноды>}."
+      bad=1; continue
+    fi
+    while IFS= read -r ip; do
+      [[ -n "$ip" ]] || continue
+      [[ -n "$pub4" && "$ip" == "$pub4" ]] && continue
+      if _site_ip_is_cloudflare "$ip"; then
+        err "${name}: ${d} → ${ip} — это адрес прокси Cloudflare (оранжевое облако). Переключите запись на «DNS only» (серое облако): домен должен указывать напрямую на IP ноды ${pub4:-}."
+      elif [[ -z "$pub4" ]]; then
+        warn "${name}: ${d} → ${ip}, а внешний IPv4 ноды определить не удалось — сверьте вручную"
+        continue
+      else
+        err "${name}: A-запись ${d} → ${ip}, а IP этой ноды ${pub4}. Исправьте A-запись (если только что меняли — подождите TTL)."
+      fi
+      bad=1
+    done <<<"$a"
+    while IFS= read -r ip; do
+      [[ -n "$ip" ]] || continue
+      [[ -n "$pub6" && "${ip,,}" == "${pub6,,}" ]] && continue
+      if [[ "${ip,,}" =~ ^(2400:cb00|2405:8100|2405:b500|2606:4700|2803:f800|2c0f:f248|2a06:98c) ]]; then
+        err "${name}: AAAA ${d} → ${ip} — прокси Cloudflare (оранжевое облако). Переключите запись на «DNS only» (серое облако) или удалите AAAA."
+      else
+        err "${name}: AAAA-запись ${d} → ${ip} не совпадает с IPv6 ноды (${pub6:-нет IPv6}). Удалите AAAA или исправьте."
+      fi
+      bad=1
+    done <<<"$aaaa"
+  done
+  if [[ -n "$unreachable" ]]; then
+    warn "Публичный DNS ${unreachable} недоступен — проверяю только доступными резолверами и обычной проверкой DNS"
+  fi
+  [[ "$bad" -eq 0 ]] || return 1
+  [[ "$checked" -gt 0 ]] && ok "Публичный DNS (Cloudflare/Google DoH, проверено: ${checked}): ${d} указывает на IP ноды"
+  return 0
 }
 
 _site_access_log_line() {
@@ -10691,6 +10790,102 @@ _site_prompt_reality_port() {
   return 0
 }
 
+_site_le_should_fallback() {
+  # _site_le_should_fallback LOGFILE — rc 0, если Let's Encrypt упёрся в лимит или недоступен
+  # (а не ошибка проверки домена: DNS, закрытый 80, неверный ответ на challenge)
+  local f="$1"
+  grep -qiE 'invalid response|fetching http://|unauthorized|timeout during connect|connection refused|dns problem|no valid ip|incorrect txt' "$f" && return 1
+  grep -qiE 'rate ?limit|too many (certificates|failed|requests|registrations)|error:ratelimited|retry after|\b429\b|could not get nonce|cannot init api|service unavailable|bad gateway|\b50[0-4]\b|internal server error|failed to connect to acme|could not resolve host|letsencrypt\.org.*(max retries exceeded|connectionerror|connection timed out|temporary failure in name resolution)|network is unreachable' "$f"
+}
+
+_site_acme_install() {
+  # pinned acme.sh (как в selfsni.sh): версия 3.1.7 + sha256; rc 1 — не удалось
+  local sha="35bf6b947478666be137f938f77c5089954f120798220e6fff390949c5ea5692"
+  local url="https://raw.githubusercontent.com/acmesh-official/acme.sh/3.1.7/acme.sh" t got
+  if [[ -x "${SITE_ACME_HOME}/acme.sh" && "$(cat "${SITE_ACME_HOME}/.gorecshit-sha256" 2>/dev/null)" == "$sha" ]]; then
+    return 0
+  fi
+  command -v sha256sum >/dev/null 2>&1 || { warn "нет sha256sum — acme.sh не проверяю и не ставлю"; return 1; }
+  t="$(mktemp -d)"
+  if ! curl -fsSL -m 90 --retry 2 -o "$t/acme.sh" "$url" 2>/dev/null; then
+    rm -rf "$t"; warn "Не удалось скачать acme.sh 3.1.7 с raw.githubusercontent.com"; return 1
+  fi
+  got="$(sha256sum "$t/acme.sh" | awk '{print $1}')"
+  if [[ "$got" != "$sha" ]]; then
+    rm -rf "$t"; warn "sha256 acme.sh не совпал (получено ${got:0:16}…, ожидалось ${sha:0:16}…) — файл НЕ запущен"; return 1
+  fi
+  mkdir -p "$SITE_ACME_HOME"
+  if ! ( cd "$t" && sh ./acme.sh --install --home "$SITE_ACME_HOME" --nocron --noprofile --auto-upgrade 0 --no-color </dev/null ) >>/var/log/gorecshit-acme.log 2>&1; then
+    rm -rf "$t"; warn "Установка acme.sh не удалась (см. /var/log/gorecshit-acme.log)"; return 1
+  fi
+  rm -rf "$t"
+  [[ -x "${SITE_ACME_HOME}/acme.sh" ]] || return 1
+  printf '%s' "$sha" >"${SITE_ACME_HOME}/.gorecshit-sha256"
+  ok "acme.sh 3.1.7 установлен в ${SITE_ACME_HOME} (sha256 совпал)"
+}
+
+_site_acme() { "${SITE_ACME_HOME}/acme.sh" --home "$SITE_ACME_HOME" --config-home "$SITE_ACME_HOME" --no-color "$@" </dev/null; }
+
+_site_acme_renew_timer() {
+  # ежедневное продление acme.sh (свой cron не ставится: --nocron) + reload nginx из --reloadcmd
+  cat >/etc/systemd/system/gorecshit-acme-renew.service <<EOF
+[Unit]
+Description=gorecshit: renew ZeroSSL site certificate (acme.sh)
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=${SITE_ACME_HOME}/acme.sh --cron --home ${SITE_ACME_HOME} --config-home ${SITE_ACME_HOME} --no-color
+EOF
+  cat >/etc/systemd/system/gorecshit-acme-renew.timer <<'EOF'
+[Unit]
+Description=gorecshit: daily ZeroSSL renewal check (acme.sh)
+
+[Timer]
+OnCalendar=*-*-* 04:23:00
+RandomizedDelaySec=1h
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+  systemctl daemon-reload >/dev/null 2>&1 || true
+  systemctl enable --now gorecshit-acme-renew.timer >/dev/null 2>&1 \
+    && ok "Автопродление ZeroSSL: gorecshit-acme-renew.timer (ежедневно, после продления reload nginx)" \
+    || warn "Не удалось включить gorecshit-acme-renew.timer — продление вручную: ${SITE_ACME_HOME}/acme.sh --cron --home ${SITE_ACME_HOME}"
+}
+
+_site_issue_zerossl() {
+  # выпуск через ZeroSSL (acme.sh сам получает EAB по почте — аккаунт ZeroSSL не нужен), ECDSA;
+  # сертификат кладётся в /etc/letsencrypt/live/DOMAIN/ (обычные файлы), nginx его читает как раньше
+  local d="$SITE_DOMAIN" live="/etc/letsencrypt/live/${SITE_DOMAIN}" email="${SITE_EMAIL:-}" rc=0
+  _site_acme_install || return 1
+  [[ -n "$email" ]] || email="gorecshit-$(od -An -N5 -tx1 /dev/urandom | tr -d ' \n')@${d}"
+  log "Выпуск сертификата ZeroSSL для ${d} через acme.sh (HTTP-01, ECDSA)…"
+  _site_acme --register-account -m "$email" --server zerossl >>/var/log/gorecshit-acme.log 2>&1 \
+    || { warn "ZeroSSL не зарегистрировал аккаунт (см. /var/log/gorecshit-acme.log)"; return 1; }
+  _site_acme --issue -d "$d" -w "$SITE_ACME_ROOT" --server zerossl --keylength ec-256 >>/var/log/gorecshit-acme.log 2>&1 || rc=$?
+  [[ "$rc" -eq 2 ]] && rc=0   # 2 = сертификат уже есть и срок не подошёл
+  if [[ "$rc" -ne 0 ]]; then
+    warn "ZeroSSL не выпустил сертификат (см. /var/log/gorecshit-acme.log)"; return 1
+  fi
+  # certbot хранит live/ как симлинки в archive/: симлинки убираем (их копия — в бэкапе запуска),
+  # иначе acme.sh записал бы ZeroSSL поверх архива certbot
+  if [[ -L "${live}/fullchain.pem" || -L "${live}/privkey.pem" ]]; then
+    backup_file "$live"
+    rm -f "${live}/fullchain.pem" "${live}/privkey.pem" "${live}/cert.pem" "${live}/chain.pem"
+  fi
+  mkdir -p "$live"
+  _site_acme --install-cert -d "$d" --ecc \
+    --fullchain-file "${live}/fullchain.pem" --key-file "${live}/privkey.pem" \
+    --reloadcmd 'nginx -t >/dev/null 2>&1 && systemctl reload nginx' >>/var/log/gorecshit-acme.log 2>&1 \
+    || { warn "acme.sh --install-cert не удался (см. /var/log/gorecshit-acme.log)"; return 1; }
+  chmod 600 "${live}/privkey.pem" 2>/dev/null || true
+  _site_acme_renew_timer
+  SITE_CERT_CA="zerossl"
+  return 0
+}
+
 _site_print_panel_values() {
   local d="$SITE_DOMAIN" target xver=0 rp="${SITE_REALITY_PORT:-443}" sid
   target="${SITE_LISTEN}:${SITE_PORT}"
@@ -10767,6 +10962,55 @@ _site_restore_after_fail() {
   nginx -t >/dev/null 2>&1 && systemctl reload nginx 2>/dev/null || true
 }
 
+_site_strict_tls_check() {
+  # _site_strict_tls_check [audit] — локальный сайт: TLS 1.3 (openssl s_client -tls1_3, SNI) и HTTP/2 с валидным сертификатом
+  # (curl --http2 --resolve). rc 0 — ок; rc 1 — ошибка (сообщения уже напечатаны)
+  local mode="${1:-install}" d="$SITE_DOMAIN" addr so out bad=0
+  local -a pp=()
+  addr="${SITE_LISTEN}:${SITE_PORT}"
+  [[ "$SITE_LISTEN" == *:* ]] && addr="[${SITE_LISTEN}]:${SITE_PORT}"
+  if [[ "${SITE_PP:-0}" -eq 1 ]]; then
+    # nginx ждёт PROXY protocol — обычный TLS-клиент не подойдёт; проверяем curl с --haproxy-protocol
+    if ! curl --help all 2>/dev/null | grep -q -- '--haproxy-protocol'; then
+      if [[ "$mode" == audit ]]; then _audit_warn "proxy_protocol: curl без --haproxy-protocol — проверку TLS 1.3 пропускаю"; else warn "proxy_protocol: curl без --haproxy-protocol — проверку TLS 1.3 пропускаю"; fi
+      return 0
+    fi
+    pp=(--haproxy-protocol)
+    out="$(curl -sS -v -o /dev/null --connect-timeout 4 --max-time 10 --haproxy-protocol --tlsv1.3 --tls-max 1.3 \
+          --resolve "${d}:${SITE_PORT}:${SITE_LISTEN}" "https://${d}:${SITE_PORT}/" 2>&1 || true)"
+    if grep -qE 'SSL connection using TLSv1\.3' <<<"$out"; then
+      if [[ "$mode" == audit ]]; then _audit_ok "TLS 1.3 на ${addr} (через PROXY protocol)"; else ok "TLS 1.3 на ${addr} (через PROXY protocol)"; fi
+    else
+      if [[ "$mode" == audit ]]; then _audit_err "Сайт на ${addr} не отвечает по TLS 1.3 (через PROXY protocol) — REALITY требует TLS 1.3. Проверьте: nginx -t; grep ssl_protocols ${SITE_NGINX_CONF}; journalctl -u nginx -n 30"; else err "Сайт на ${addr} не отвечает по TLS 1.3 (через PROXY protocol) — REALITY требует TLS 1.3. Проверьте: nginx -t; grep ssl_protocols ${SITE_NGINX_CONF}; journalctl -u nginx -n 30"; fi
+      bad=1
+    fi
+  else
+    so="$(timeout 8 openssl s_client -connect "$addr" -servername "$d" -tls1_3 </dev/null 2>/dev/null | tr -d '\0' || true)"
+    if grep -qE 'Protocol *: *TLSv1\.3|New, TLSv1\.3|TLSv1\.3,' <<<"$so" && grep -q 'BEGIN CERTIFICATE' <<<"$so"; then
+      if [[ "$mode" == audit ]]; then _audit_ok "TLS 1.3 на ${addr} (SNI ${d}) работает"; else ok "TLS 1.3 на ${addr} (SNI ${d}) работает"; fi
+    else
+      if [[ "$mode" == audit ]]; then _audit_err "Сайт на ${addr} (SNI ${d}) не отвечает по TLS 1.3 — REALITY требует TLS 1.3. Проверьте: nginx -t; grep -n 'ssl_protocols' ${SITE_NGINX_CONF}; ss -ltnp | grep ':${SITE_PORT} '; journalctl -u nginx -n 30"; else err "Сайт на ${addr} (SNI ${d}) не отвечает по TLS 1.3 — REALITY требует TLS 1.3. Проверьте: nginx -t; grep -n 'ssl_protocols' ${SITE_NGINX_CONF}; ss -ltnp | grep ':${SITE_PORT} '; journalctl -u nginx -n 30"; fi
+      bad=1
+    fi
+  fi
+  out="$(curl -sS --connect-timeout 4 --max-time 10 --http2 "${pp[@]}" --resolve "${d}:${SITE_PORT}:${SITE_LISTEN}" \
+        -o /dev/null -w '%{http_code} %{http_version} %{ssl_verify_result}' "https://${d}:${SITE_PORT}/" 2>&1 || true)"
+  case "$out" in
+    "200 2 0")
+      if [[ "$mode" == audit ]]; then _audit_ok "HTTP/2 на ${addr}: 200, сертификат валиден и подходит к ${d}"; else ok "HTTP/2 на ${addr}: 200, сертификат валиден и подходит к ${d}"; fi ;;
+    "200 2 "*)
+      if [[ "$mode" == audit ]]; then _audit_err "HTTP/2 отвечает, но сертификат не прошёл проверку (код ${out##* }): не тот домен, истёк или нет цепочки. Проверьте: openssl x509 -in /etc/letsencrypt/live/${d}/fullchain.pem -noout -subject -enddate; date"; else err "HTTP/2 отвечает, но сертификат не прошёл проверку (код ${out##* }): не тот домен, истёк или нет цепочки. Проверьте: openssl x509 -in /etc/letsencrypt/live/${d}/fullchain.pem -noout -subject -enddate; date"; fi
+      bad=1 ;;
+    "200 1.1 "*)
+      if [[ "$mode" == audit ]]; then _audit_err "Сайт отвечает по HTTP/1.1, а не HTTP/2 — включите http2 в ${SITE_NGINX_CONF} (listen … ssl http2 или http2 on;)"; else err "Сайт отвечает по HTTP/1.1, а не HTTP/2 — включите http2 в ${SITE_NGINX_CONF} (listen … ssl http2 или http2 on;)"; fi
+      bad=1 ;;
+    *)
+      if [[ "$mode" == audit ]]; then _audit_err "HTTP/2-проверка https://${d}:${SITE_PORT}/ через ${addr} не прошла: ${out:-нет ответа}. Проверьте: nginx -t; systemctl status nginx"; else err "HTTP/2-проверка https://${d}:${SITE_PORT}/ через ${addr} не прошла: ${out:-нет ответа}. Проверьте: nginx -t; systemctl status nginx"; fi
+      bad=1 ;;
+  esac
+  return "$bad"
+}
+
 _site_local_get() {
   # _site_local_get PATH [-o FILE] — GET через локальный listener (как его видит REALITY)
   local path="$1"; shift
@@ -10796,7 +11040,7 @@ _site_preview_dns() {
   local p4 p6
   p4="$(_audit_detect_public_ipv4 2>/dev/null || true)"
   p6="$(_audit_detect_public_ipv6 2>/dev/null || true)"
-  if _site_check_dns "$SITE_DOMAIN" "$p4" "$p6"; then
+  if _site_check_dns "$SITE_DOMAIN" "$p4" "$p6" && _site_check_dns_public "$SITE_DOMAIN" "$p4" "$p6"; then
     return 0
   fi
   warn "Домен ${SITE_DOMAIN} сейчас не указывает на эту ноду. Можно указать другой (n) или отменить (0)."
@@ -11031,7 +11275,7 @@ configure_site() {
   pub6="$(_audit_detect_public_ipv6 2>/dev/null || true)"
   if [[ "$SITE_SKIP_DNS" -eq 1 ]]; then
     warn "Проверка DNS пропущена (--site-skip-dns-check)"
-  elif ! _site_check_dns "$SITE_DOMAIN" "$pub4" "$pub6"; then
+  elif ! _site_check_dns "$SITE_DOMAIN" "$pub4" "$pub6" || ! _site_check_dns_public "$SITE_DOMAIN" "$pub4" "$pub6"; then
     err "Исправьте DNS и повторите: gorecshit --site-domain ${SITE_DOMAIN}"
     return 1
   fi
@@ -11127,14 +11371,36 @@ configure_site() {
     [[ -s "${live}/fullchain.pem" ]] || cert_new=1
     local -a mail=(--register-unsafely-without-email)
     [[ -n "$SITE_EMAIL" ]] && mail=(--email "$SITE_EMAIL")
-    log "Выпуск сертификата Let's Encrypt для ${SITE_DOMAIN} (HTTP-01 через :80)…"
-    if ! certbot certonly --webroot -w "$SITE_ACME_ROOT" -d "$SITE_DOMAIN" --cert-name "$SITE_DOMAIN" \
-         --non-interactive --agree-tos "${mail[@]}" --keep-until-expiring \
-         --deploy-hook 'nginx -t && systemctl reload nginx' 2>&1 | tail -15; then
-      :
+    local cb_log kt=()
+    cb_log="$(mktemp)"
+    # ECDSA для новых сертификатов; существующий ключ certbot сохраняет (renewal conf хранит key_type)
+    if [[ ! -e "/etc/letsencrypt/renewal/${SITE_DOMAIN}.conf" ]] && certbot --help 2>/dev/null | grep -q -- '--key-type'; then
+      kt=(--key-type ecdsa)
     fi
+    if [[ "$SITE_CA" != "zerossl" ]]; then
+      log "Выпуск сертификата Let's Encrypt для ${SITE_DOMAIN} (HTTP-01 через :80)…"
+      certbot certonly --webroot -w "$SITE_ACME_ROOT" -d "$SITE_DOMAIN" --cert-name "$SITE_DOMAIN" \
+           --non-interactive --agree-tos "${mail[@]}" --keep-until-expiring "${kt[@]}" \
+           --deploy-hook 'nginx -t && systemctl reload nginx' >"$cb_log" 2>&1 || true
+      tail -15 "$cb_log"
+      if [[ -s "${live}/fullchain.pem" ]] && openssl x509 -checkend $(( 30 * 86400 )) -noout -in "${live}/fullchain.pem" >/dev/null 2>&1; then
+        SITE_CERT_CA="letsencrypt"
+      fi
+    fi
+    # запасной вариант: ZeroSSL через закреплённый acme.sh (EAB acme.sh получает сам по почте — без аккаунта)
+    # нужен новый сертификат, если файла нет или он истекает < 30 дней (старый файл при неудаче остаётся)
+    if { [[ ! -s "${live}/fullchain.pem" ]] || ! openssl x509 -checkend $(( 30 * 86400 )) -noout -in "${live}/fullchain.pem" >/dev/null 2>&1; } \
+         && { [[ "$SITE_CA" == "zerossl" ]] \
+         || { [[ "$SITE_CA" == "auto" ]] && _site_le_should_fallback "$cb_log"; }; }; then
+      if [[ "$SITE_CA" == "auto" ]]; then
+        warn "Let's Encrypt сейчас не выдаёт сертификат (лимит или сервис недоступен) — пробую ZeroSSL"
+      fi
+      _site_issue_zerossl || true
+    fi
+    rm -f "$cb_log"
     if [[ ! -s "${live}/fullchain.pem" ]]; then
       err "Сертификат не выпущен. Частые причины: A-запись не на этот IP / оранжевое облако Cloudflare; 80/tcp закрыт у хостера; лимит Let's Encrypt (5 в неделю на домен)."
+      [[ "$SITE_CA" == "letsencrypt" ]] && err "Запасной ZeroSSL выключен (--site-ca letsencrypt). Разрешить: --site-ca auto"
       err "Лог: /var/log/letsencrypt/letsencrypt.log"
       _site_restore_after_fail
       [[ "$ufw80" -eq 1 ]] && ufw --force delete allow 80/tcp >/dev/null 2>&1 || true
@@ -11249,6 +11515,7 @@ HOOK
     echo "SITE_EPOCH=${SITE_EPOCH}"
     echo "SITE_TRAP=${SITE_TRAP:-0}"
     echo "SITE_REALITY_PORT=${SITE_REALITY_PORT}"
+    [[ -n "$SITE_CERT_CA" ]] && echo "SITE_CERT_CA=${SITE_CERT_CA}"
     [[ -n "$SITE_UFW_REALITY" ]] && echo "SITE_UFW_REALITY=${SITE_UFW_REALITY}"
     echo "SITE_VERSION=${VERSION}"
   } >"$SITE_STATE_FILE"
@@ -11282,6 +11549,11 @@ HOOK
   else
     warn "Самопроверка: ${SITE_LISTEN}:${SITE_PORT} ответил «${code:-нет ответа}» — проверьте: nginx -t; journalctl -u nginx"
   fi
+  SITE_STRICT_FAIL=0
+  if ! _site_strict_tls_check; then
+    SITE_STRICT_FAIL=1
+    err "Строгая самопроверка не пройдена: REALITY отдаёт зондам этот локальный сайт, ему нужны TLS 1.3 и HTTP/2. Сайт установлен, но исправьте nginx и повторите: gorecshit --site-domain ${SITE_DOMAIN}; проверка: gorecshit --audit"
+  fi
   if [[ "$SITE_MODE_ACTIVE" == "public" ]]; then
     ok "Сайт открыт: https://${SITE_DOMAIN}/"
   fi
@@ -11300,6 +11572,10 @@ run_site_only() {
   if ! configure_site; then
     err "Сайт-маскировка не установлена — см. ошибку выше (при сбое nginx возвращается как был). Откат запуска: $(rollback_hint_cmd)"
     install_cli_command
+    exit 1
+  fi
+  if [[ "${SITE_STRICT_FAIL:-0}" -eq 1 ]]; then
+    err "Сайт-маскировка установлена, но строгая самопроверка TLS 1.3 / HTTP/2 не пройдена (см. выше)"
     exit 1
   fi
   install_cli_command
@@ -11399,6 +11675,11 @@ _audit_site() {
       fi
     fi
     rm -rf "$tmp"
+  fi
+
+  # 3b) TLS 1.3 + HTTP/2 локального сайта (нужны REALITY)
+  if [[ "$SITE_PP" -eq 1 ]] || _site_port_listening "$SITE_PORT"; then
+    _site_strict_tls_check audit || true
   fi
 
   # 4) снаружи: порт REALITY (site.env SITE_REALITY_PORT, по умолчанию 443) с SNI домена должен отдавать НАШ сертификат
@@ -14170,6 +14451,7 @@ run_hardening() {
   configure_stealth
   configure_decoy_web
   configure_site || warn "Сайт-маскировка не установлена (остальная защита применена) — повтор: gorecshit --site-domain <домен>"
+  [[ "${SITE_STRICT_FAIL:-0}" -eq 1 ]] && warn "Сайт-маскировка: строгая самопроверка TLS 1.3 / HTTP/2 не пройдена (см. выше) — gorecshit --audit"
   configure_hostname_tz
   configure_docker_journal
   maybe_apply_docker_daemon_restart
