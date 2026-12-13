@@ -249,6 +249,8 @@ sudo gorecshit --stealth
 
 ### v2.11.0 — ускорение ноды: BBR/sysctl и nginx для xhttp (меню 11 → 21, `--speed-tune`)
 
+- **Порт REALITY для клиентов (меню 10):** при установке сайта-маскировки скрипт спрашивает «Порт REALITY для клиентов (Enter = 443)» (или сохранённое значение); флаг `--reality-port N` для запуска без вопросов. Порт 1–65535, кроме 80 и локального `--site-port`; если порт занят не Xray (в том числе только на 127.0.0.1, например XHTTP из меню 13) — предупреждение. Порт открывается в UFW (`gorecshit-reality`, при смене порта прежнее правило убирается, откат учтён), сохраняется в `site.env` как `SITE_REALITY_PORT` и подставляется в подсказку для панели: порт inbound REALITY, готовый JSON inbound и порт хоста. Аудит (меню 8) проверяет сертификат снаружи на этом порту. Домен из `serverNames` должен указывать напрямую на IP ноды (Cloudflare — серое облако).
+
 Новый пункт **21** в меню 11 («Защита от обнаружения») и флаг `--speed-tune [all|sysctl|nginx]`. В меню есть «показать план» (ничего не меняет, то же, что `--speed-tune --dry-run`), «применить всё», «только sysctl», «только nginx».
 
 **sysctl** (`/etc/sysctl.d/99-zz-bbr.conf`; имя `99-zz-*` применяется последним и перекрывает прежние файлы, в том числе созданные gorecshit):
@@ -628,6 +630,7 @@ sudo bash install.sh --panel-ip X.X.X.X --modules ufw,blocklist,hide_ports,anti_
 | `--decoy-web` | Декой `:80 → 301 https` через существующий nginx (только если безопасно). |
 | `--site-domain D` | Сайт-маскировка: поддомен + Let's Encrypt + сайт для REALITY self-steal. Без `--panel-ip` запускает только этот модуль. |
 | `--site-email E` / `--site-theme T` / `--site-mode M` / `--site-port N` / `--site-listen IP` | Почта для LE; шаблон `random` (по умолчанию) или имя из 12 (`it`, `architect`, `bakery`, `bike`, `accounting`, `lingua`, `florist`, `furniture`, `travel`…); режим `auto\|selfsteal\|public`; локальный порт (9443); адрес (127.0.0.1). |
+| `--reality-port N` | Публичный порт inbound REALITY для клиентов (меню 10; по умолчанию 443 или сохранённый в `site.env`). Открывается в UFW, попадает в подсказку для панели и в аудит. |
 | `--site-proxy-protocol` / `--site-close-80` / `--site-seed S` / `--site-regen` / `--site-skip-dns-check` | PROXY protocol (`xver 1`); закрыть 80 после выпуска; воспроизводимый сайт по сиду; новый случайный сайт при повторном запуске; без проверки DNS. |
 | `--tcp-timestamps-off` | **Устарел (v2.9.0)**: игнорируется с предупреждением. Вернуть timestamps=1 — меню 9 / `--stealth`. |
 | `--ipv6-off` | Опционально отключить IPv6 (по умолчанию IPv6 **остаётся**). |

@@ -92,6 +92,9 @@ SITE_REGEN=0             # --site-regen: new random theme+seed on re-run
 SITE_PREV_THEME=""; SITE_BRAND=""; SITE_CITY=""
 SITE_ROOT=""
 SITE_PORT_SET=""; SITE_LISTEN_SET=""; SITE_PP_SET=""
+SITE_REALITY_PORT=443    # --reality-port: public port of the REALITY inbound (Xray, clients connect here)
+SITE_REALITY_PORT_SET=""
+SITE_UFW_REALITY=""      # port opened in UFW by the site module for REALITY (comment gorecshit-reality)
 SITE_NET_HOST=2
 SITE_DEFAULT80=1
 SITE_GEN_THEME=""
@@ -364,6 +367,8 @@ Options:
   --site-mode M              auto|selfsteal|public (auto: remnanode on host or 443 busy → selfsteal;
                              public only without remnanode; public on a node needs confirmation/--yes)
   --site-port N              Local TLS port for REALITY target (default 9443)
+  --reality-port N           Public port of the REALITY inbound in the panel (Xray; default 443,
+                             or the value saved in site.env). Menu 10 asks for it interactively
   --site-listen IP           Local listen address (default 127.0.0.1; docker0 IP if remnanode not host-net)
   --site-proxy-protocol      nginx expects PROXY protocol on the local port (set xver=1 in panel)
   --site-close-80            Close 80/tcp after issuing; certbot opens it briefly on renewal
@@ -795,6 +800,7 @@ parse_args() {
       --site-regen) SITE_REGEN=1; shift ;;
       --site-mode) SITE_MODE="${2:-auto}"; shift 2 ;;
       --site-port) SITE_PORT="${2:-}"; SITE_PORT_SET=1; shift 2 ;;
+      --reality-port) SITE_REALITY_PORT="${2:-}"; SITE_REALITY_PORT_SET=1; shift 2 ;;
       --site-listen) SITE_LISTEN="${2:-}"; SITE_LISTEN_SET=1; shift 2 ;;
       --site-proxy-protocol) SITE_PP=1; SITE_PP_SET=1; shift ;;
       --site-close-80) SITE_CLOSE80=1; shift ;;
@@ -10293,6 +10299,8 @@ _site_load_state() {
       SITE_THEME) SITE_PREV_THEME="$v"; [[ -n "$SITE_THEME_SET" || "$SITE_REGEN" -eq 1 ]] || SITE_THEME="$v" ;;
       SITE_MODE_ACTIVE) SITE_MODE_ACTIVE="$v" ;;
       SITE_PORT) [[ -n "$SITE_PORT_SET" ]] || SITE_PORT="$v" ;;
+      SITE_REALITY_PORT) [[ -n "$SITE_REALITY_PORT_SET" || ! "$v" =~ ^[0-9]+$ ]] || SITE_REALITY_PORT="$v" ;;
+      SITE_UFW_REALITY) [[ "$v" =~ ^[0-9]+$ ]] && SITE_UFW_REALITY="$v" ;;
       SITE_LISTEN) [[ -n "$SITE_LISTEN_SET" ]] || SITE_LISTEN="$v" ;;
       SITE_PP) [[ -n "$SITE_PP_SET" ]] || SITE_PP="$v" ;;
       SITE_ROOT) SITE_ROOT="$v" ;;
@@ -10560,28 +10568,184 @@ _site_write_nginx_conf() {
   } >"$SITE_NGINX_CONF"
 }
 
+_site_norm_port() {
+  # _site_norm_port VALUE — печатает порт без ведущих нулей; rc 1 — не целое 1–65535
+  local p="${1//[[:space:]]/}"
+  [[ "$p" =~ ^[0-9]{1,5}$ ]] || return 1
+  p=$((10#$p))
+  (( p >= 1 && p <= 65535 )) || return 1
+  printf '%s' "$p"
+}
+
+_site_port_listeners() {
+  # _site_port_listeners PORT — строки ss по TCP-слушателям порта: «адрес процесс»
+  local line addr proc
+  while IFS= read -r line; do
+    [[ -n "$line" ]] || continue
+    addr="$(ss_local_addr "$line")"
+    proc="$(sed -n 's/.*users:(("\([^"]*\)".*/\1/p' <<<"$line" | head -1 || true)"
+    printf '%s %s\n' "${addr:-?}" "${proc:-?}"
+  done < <(ss -Hltnp "( sport = :$1 )" 2>/dev/null || true)
+}
+
+_site_xhttp_local_ports() {
+  # локальные порты Xray из установок XHTTP (меню 13): xhttp-*.env и nginx-конфиги этих доменов
+  local d p f
+  while IFS= read -r d; do
+    [[ -n "$d" ]] || continue
+    p="$(_xh_state_get "$(_xh_state_file "$d")" XH_PORT)"
+    [[ "$p" =~ ^[0-9]+$ ]] && printf '%s\n' "$p"
+    f="$(_xh_conf_file "$d")"
+    [[ -f "$f" ]] || continue
+    sed -nE 's/^[[:space:]]*server[[:space:]]+127\.0\.0\.1:([0-9]+)[[:space:]]*;.*/\1/p' "$f"
+  done < <(_xh_state_domains) | sort -u
+}
+
+_site_reality_port_check() {
+  # _site_reality_port_check — предупреждения (не отказ) о занятости публичного порта REALITY
+  local rp="$SITE_REALITY_PORT" addr proc lb_proc="" pub_proc="" xp
+  while read -r addr proc; do
+    [[ -n "$addr" ]] || continue
+    if ss_is_loopback_addr "$addr"; then
+      [[ -n "$lb_proc" ]] || lb_proc="$proc"
+    else
+      [[ -n "$pub_proc" ]] || pub_proc="$proc"
+    fi
+  done < <(_site_port_listeners "$rp")
+  xp="$(_site_xhttp_local_ports | grep -x "$rp" | head -1 || true)"
+  # любой слушатель только на 127.0.0.1/::1 мешает Xray занять 0.0.0.0:PORT («address already in use»)
+  if [[ -n "$xp" ]] || [[ -n "$lb_proc" && -z "$pub_proc" ]]; then
+    if [[ -n "$xp" ]]; then
+      warn "Порт ${rp}: на 127.0.0.1:${rp} Xray принимает XHTTP от nginx (меню 13). Если поставить REALITY на публичный ${rp}, Xray не сможет занять 0.0.0.0:${rp} («address already in use»). Выберите другой порт REALITY или уберите/перенесите XHTTP из меню 13."
+    else
+      if _site_xray_proc "$lb_proc"; then
+        warn "Порт ${rp} слушается только локально (127.0.0.1:${rp}, «${lb_proc}») — похоже на XHTTP из меню 13 за nginx. Публичный REALITY на ${rp} с ним столкнётся («address already in use»). Выберите другой порт."
+      else
+        warn "Порт ${rp} слушается только локально (127.0.0.1:${rp}, «${lb_proc}»). Публичный REALITY на ${rp} с ним столкнётся («address already in use»). Выберите другой порт или освободите ${rp}."
+      fi
+    fi
+    return 0
+  fi
+  if [[ -n "$pub_proc" ]]; then
+    if _site_xray_proc "$pub_proc"; then
+      log "Порт REALITY ${rp} уже слушает «${pub_proc}» — это Xray, всё в порядке"
+    elif [[ "$pub_proc" == nginx* ]] && [[ "$rp" == 443 ]]; then
+      warn "Порт 443 держит nginx — REALITY на 443 не запустится, пока nginx на нём (режим public сайта или XHTTP меню 13)"
+    else
+      warn "Порт REALITY ${rp} сейчас держит «${pub_proc}» (не Xray) — Xray не сможет открыть на нём inbound. Выберите другой порт или освободите ${rp}."
+    fi
+  fi
+  return 0
+}
+
+_site_validate_reality_port() {
+  # нормализует SITE_REALITY_PORT; rc 1 — недопустимое значение (сообщение уже напечатано)
+  local p
+  if ! p="$(_site_norm_port "$SITE_REALITY_PORT")"; then
+    err "Некорректный порт REALITY «${SITE_REALITY_PORT}» (нужно целое 1–65535; по умолчанию 443)"
+    return 1
+  fi
+  SITE_REALITY_PORT="$p"
+  if [[ "$p" == 80 ]]; then
+    err "Порт REALITY 80 нельзя: 80 держит nginx для выпуска сертификата (HTTP-01) и редиректа на https"
+    return 1
+  fi
+  if [[ "$p" == "$SITE_PORT" ]]; then
+    err "Порт REALITY ${p} совпадает с локальным портом сайта (--site-port ${SITE_PORT}) — выберите другой, например 443 или 10000"
+    return 1
+  fi
+  return 0
+}
+
+_site_prompt_reality_port() {
+  # интерактив: публичный порт REALITY для клиентов; Enter — сохранённый/443.
+  # Не спрашиваем при --reality-port, --yes и без терминала.
+  [[ -z "$SITE_REALITY_PORT_SET" ]] || return 0
+  [[ "${CLI_ASSUME_YES:-0}" -eq 0 ]] && _tty_usable || return 0
+  local ans p
+  while true; do
+    ans=""
+    prompt_user "Порт REALITY для клиентов (Enter = ${SITE_REALITY_PORT}): " ans
+    ans="$(tr -d ' \r' <<<"$ans")"
+    if [[ -z "$ans" ]]; then
+      p="$SITE_REALITY_PORT"
+    else
+      p="$ans"
+    fi
+    if ! p="$(_site_norm_port "$p")"; then
+      warn "Порт — целое число 1–65535 (например 443 или 10000)"
+      continue
+    fi
+    if [[ "$p" == 80 ]]; then
+      warn "Порт 80 нельзя: его использует nginx для сертификата и редиректа"
+      continue
+    fi
+    if [[ "$p" == "$SITE_PORT" ]]; then
+      warn "Порт ${p} — локальный порт сайта (--site-port), для REALITY нужен другой"
+      continue
+    fi
+    SITE_REALITY_PORT="$p"
+    break
+  done
+  _site_reality_port_check
+  return 0
+}
+
 _site_print_panel_values() {
-  local d="$SITE_DOMAIN" target xver=0
+  local d="$SITE_DOMAIN" target xver=0 rp="${SITE_REALITY_PORT:-443}" sid
   target="${SITE_LISTEN}:${SITE_PORT}"
   [[ "$SITE_PP" -eq 1 ]] && xver=1
+  sid="$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
   echo
   menu_sep
   printf '%b📋 Что вставить в панель Remnawave (сам скрипт панель НЕ меняет):%b\n' "${C_BOLD}" "${C_RESET}"
-  echo "  Config Profiles → профиль ноды → inbound VLESS REALITY (порт 443) → streamSettings.realitySettings:"
+  echo "  Порт REALITY для клиентов: ${rp}"
+  echo "  Config Profiles → профиль ноды → inbound VLESS REALITY (порт ${rp}) → streamSettings.realitySettings:"
   echo
   echo "    \"target\": \"${target}\",          ← в старых xray это поле называется \"dest\""
   echo "    \"serverNames\": [\"${d}\"],"
   echo "    \"xver\": ${xver}"
   echo
   echo "  privateKey / shortIds НЕ меняйте. Рекомендуется: \"flow\": \"xtls-rprx-vision\" у клиентов."
-  echo "  Hosts → у хостов этой ноды поле SNI = ${d} (иначе клиенты пришлют старый SNI)."
+  echo
+  echo "  Готовый inbound VLESS REALITY (порт ${rp}) — добавить в \"inbounds\" профиля (весь профиль не заменяйте):"
+  cat <<JSON
+  {
+    "tag": "VLESS-REALITY-${rp}",
+    "listen": "0.0.0.0",
+    "port": ${rp},
+    "protocol": "vless",
+    "settings": { "clients": [], "decryption": "none" },
+    "sniffing": { "enabled": true, "routeOnly": true, "destOverride": ["http", "tls", "quic"] },
+    "streamSettings": {
+      "network": "raw",
+      "security": "reality",
+      "realitySettings": {
+        "show": false,
+        "xver": ${xver},
+        "target": "${target}",
+        "serverNames": ["${d}"],
+        "privateKey": "<privateKey из панели>",
+        "shortIds": ["${sid}"]
+      }
+    }
+  }
+JSON
+  echo "  Если inbound REALITY уже есть — поменяйте в нём только \"port\": ${rp} и поля выше, privateKey оставьте свой."
+  echo
+  echo "  Hosts → хост этой ноды: адрес ${d}, порт ${rp}, SNI ${d}, flow xtls-rprx-vision, fingerprint chrome."
+  echo "  ⚠ Домен из serverNames (${d}) должен указывать напрямую на IP этой ноды (в Cloudflare — серое облако, без проксирования), иначе фильтры SNI у хостера режут REALITY."
   echo "  Плавный переход: на время добавьте ${d} в serverNames рядом со старыми именами, смените SNI"
   echo "  в Hosts, дождитесь обновления подписок (сутки), затем уберите старые имена."
   if [[ "$SITE_PP" -eq 1 ]]; then
     echo "  xver=1 обязателен: nginx на ${target} ждёт PROXY protocol — без него сайт через REALITY не откроется."
   fi
   if [[ "$SITE_MODE_ACTIVE" == "public" ]]; then
-    echo "  Режим public: nginx сам слушает 443. Если REALITY на другом порту — target тот же (${target})."
+    if [[ "${SITE_REALITY_PORT:-443}" == 443 ]]; then
+      echo "  Режим public: nginx сам слушает 443. Если REALITY на другом порту — target тот же (${target})."
+    else
+      echo "  Режим public: nginx сам слушает 443 — с REALITY на порту ${SITE_REALITY_PORT} он не конфликтует; target тот же (${target})."
+    fi
     echo "  На ноде с remnanode public ломает профили с 443 — вернуть selfsteal: sudo gorecshit --site-fix-443"
   fi
   case "$SITE_NET_HOST" in
@@ -10680,7 +10844,7 @@ _site_confirm_setup() {
     pub=""
     [[ "$SITE_MODE_ACTIVE" == public ]] && pub=' + публичный 443'
     ans=""
-    prompt_user "Домен ${SITE_DOMAIN}, режим ${SITE_MODE_ACTIVE}, сайт на ${SITE_LISTEN}:${SITE_PORT}${pub}. [Y] продолжить / [n] изменить домен / [0] отмена: " ans
+    prompt_user "Домен ${SITE_DOMAIN}, режим ${SITE_MODE_ACTIVE}, сайт на ${SITE_LISTEN}:${SITE_PORT}${pub}, порт REALITY ${SITE_REALITY_PORT}. [Y] продолжить / [n] изменить домен / [0] отмена: " ans
     ans="$(tr -d ' \r' <<<"$ans")"
     if [[ -z "$ans" || "$ans" =~ ^[YyДд]$ || "$ans" =~ ^([Yy][Ee][Ss]|[Дд][Аа])$ ]]; then
       if _site_domain_blocked; then
@@ -10758,6 +10922,13 @@ configure_site() {
   if [[ -n "$SITE_EMAIL" && ! "$SITE_EMAIL" =~ ^[^@[:space:]]+@[^@[:space:]]+\.[^@[:space:]]+$ ]]; then
     err "Некорректный --site-email: ${SITE_EMAIL}"; return 1
   fi
+  # --- публичный порт REALITY (v2.11.0) ---
+  _site_prompt_reality_port
+  if ! _site_validate_reality_port; then
+    [[ -n "$SITE_REALITY_PORT_SET" ]] && err "Исправьте --reality-port"
+    return 1
+  fi
+  [[ -n "$SITE_REALITY_PORT_SET" || "${CLI_ASSUME_YES:-0}" -eq 1 ]] && _site_reality_port_check
 
   # --- режим ---
   # v2.8.3: на хосте с remnanode auto = ВСЕГДА selfsteal. Свободный сейчас 443 ничего не значит:
@@ -10844,6 +11015,10 @@ configure_site() {
       "${C_YEL}" "${C_RESET}" "$SITE_DOMAIN" "$SITE_THEME" "$SITE_DOMAIN" "$SITE_NGINX_CONF" "$SITE_LISTEN" "$SITE_PORT" \
       "$([[ "$SITE_PP" -eq 1 ]] && echo ' proxy_protocol')" "$([[ "$SITE_MODE_ACTIVE" == public ]] && echo ' + public 443')" \
       "$([[ "$SITE_CLOSE80" -eq 1 ]] && echo ' (закрыть после выпуска)')" "$SITE_STATE_FILE"
+    printf '%b[DRY]%b порт REALITY для клиентов: %s; UFW (если активен): ufw allow %s/tcp comment gorecshit-reality%s; state: SITE_REALITY_PORT=%s\n' \
+      "${C_YEL}" "${C_RESET}" "$SITE_REALITY_PORT" "$SITE_REALITY_PORT" \
+      "$([[ -n "$SITE_UFW_REALITY" && "$SITE_UFW_REALITY" != "$SITE_REALITY_PORT" ]] && echo "; убрать прежнее правило gorecshit-reality для ${SITE_UFW_REALITY}")" \
+      "$SITE_REALITY_PORT"
     SITE_ROOT="/var/www/${SITE_DOMAIN}"
     _site_print_panel_values
     return 0
@@ -10933,7 +11108,7 @@ configure_site() {
   mkdir -p "${SITE_ACME_ROOT}/.well-known/acme-challenge"
 
   # --- UFW 80 (нужен для HTTP-01; у обычного сайта 80 открыт) ---
-  local ufw80=0 ufw443=0 ufwbr=0
+  local ufw80=0 ufw443=0 ufwbr=0 ufwreality=0 ufwreality_removed=""
   if _site_ufw_active && ! _site_ufw_has_public 80; then
     ufw allow 80/tcp comment 'gorecshit-site-80' >/dev/null 2>&1 || true
     ufw80=1
@@ -10987,6 +11162,26 @@ configure_site() {
     if [[ "$SITE_NET_HOST" -eq 1 && "$SITE_LISTEN" != 127.* ]]; then
       ufw allow from 172.16.0.0/12 to any port "$SITE_PORT" proto tcp comment 'gorecshit-site-bridge' >/dev/null 2>&1 || true
       ufwbr=1
+    fi
+    # v2.11.0: публичный порт REALITY для клиентов (по умолчанию 443)
+    if [[ -n "$SITE_UFW_REALITY" && "$SITE_UFW_REALITY" != "$SITE_REALITY_PORT" ]]; then
+      # порт сменили при повторном запуске — убираем правило, которое добавили для прежнего порта
+      if ufw status 2>/dev/null | grep -qE "^${SITE_UFW_REALITY}/tcp[[:space:]]+ALLOW[[:space:]]+(IN[[:space:]]+)?Anywhere.*# gorecshit-reality"; then
+        ufw --force delete allow "${SITE_UFW_REALITY}/tcp" >/dev/null 2>&1 && ufwreality_removed="$SITE_UFW_REALITY" \
+          && log "UFW: убрано прежнее правило ${SITE_UFW_REALITY}/tcp (gorecshit-reality)"
+      fi
+      SITE_UFW_REALITY=""
+    fi
+    if ! _site_ufw_has_public "$SITE_REALITY_PORT"; then
+      if ufw allow "${SITE_REALITY_PORT}/tcp" comment 'gorecshit-reality' >/dev/null 2>&1; then
+        ufwreality=1
+        SITE_UFW_REALITY="$SITE_REALITY_PORT"
+        ok "UFW: ${SITE_REALITY_PORT}/tcp открыт для REALITY (gorecshit-reality)"
+      else
+        warn "UFW: не удалось открыть ${SITE_REALITY_PORT}/tcp — откройте вручную: ufw allow ${SITE_REALITY_PORT}/tcp"
+      fi
+    else
+      log "UFW: ${SITE_REALITY_PORT}/tcp уже открыт"
     fi
   fi
 
@@ -11053,6 +11248,8 @@ HOOK
     echo "SITE_HTTP_PAGE=${SITE_HTTP_PAGE}"
     echo "SITE_EPOCH=${SITE_EPOCH}"
     echo "SITE_TRAP=${SITE_TRAP:-0}"
+    echo "SITE_REALITY_PORT=${SITE_REALITY_PORT}"
+    [[ -n "$SITE_UFW_REALITY" ]] && echo "SITE_UFW_REALITY=${SITE_UFW_REALITY}"
     echo "SITE_VERSION=${VERSION}"
   } >"$SITE_STATE_FILE"
 
@@ -11068,6 +11265,8 @@ HOOK
   [[ "$ufw80" -eq 1 ]] && rb_body+=$'\n''command -v ufw >/dev/null && ufw --force delete allow 80/tcp >/dev/null 2>&1 || true'
   [[ "$ufw443" -eq 1 ]] && rb_body+=$'\n''command -v ufw >/dev/null && ufw --force delete allow 443/tcp >/dev/null 2>&1 || true'
   [[ "$ufwbr" -eq 1 ]] && rb_body+=$'\n''command -v ufw >/dev/null && ufw --force delete allow from 172.16.0.0/12 to any port "$SITE_RB_PORT" proto tcp >/dev/null 2>&1 || true'
+  [[ "$ufwreality" -eq 1 ]] && rb_body+=$'\n'"command -v ufw >/dev/null && ufw --force delete allow ${SITE_REALITY_PORT}/tcp >/dev/null 2>&1 || true"
+  [[ -n "$ufwreality_removed" ]] && rb_body+=$'\n'"command -v ufw >/dev/null && ufw allow ${ufwreality_removed}/tcp comment 'gorecshit-reality' >/dev/null 2>&1 || true"
   if [[ "$nginx_installed" -eq 1 ]]; then
     rb_body+=$'\n''if ls /etc/nginx/conf.d/*.conf >/dev/null 2>&1; then nginx -t >/dev/null 2>&1 && systemctl reload nginx 2>/dev/null || true; else systemctl disable --now nginx >/dev/null 2>&1 || true; fi'
   else
@@ -11202,20 +11401,23 @@ _audit_site() {
     rm -rf "$tmp"
   fi
 
-  # 4) снаружи: 443 с SNI домена должен отдавать НАШ сертификат (= панель переключена на self-steal)
+  # 4) снаружи: порт REALITY (site.env SITE_REALITY_PORT, по умолчанию 443) с SNI домена должен отдавать НАШ сертификат
+  local rp="${SITE_REALITY_PORT:-443}"
+  [[ "$rp" =~ ^[0-9]+$ ]] || rp=443
+  _audit_info "Порт REALITY для клиентов: ${rp} (из ${SITE_STATE_FILE}; сменить: меню 10 или --reality-port N)"
   if [[ -n "$pub" && -s "$live" ]] && command -v openssl >/dev/null 2>&1; then
     local ext loc
-    ext="$(timeout 8 openssl s_client -connect "${pub}:443" -servername "$d" </dev/null 2>/dev/null | openssl x509 -noout -fingerprint -sha256 2>/dev/null | cut -d= -f2 || true)"
+    ext="$(timeout 8 openssl s_client -connect "${pub}:${rp}" -servername "$d" </dev/null 2>/dev/null | openssl x509 -noout -fingerprint -sha256 2>/dev/null | cut -d= -f2 || true)"
     loc="$(openssl x509 -noout -fingerprint -sha256 -in "$live" 2>/dev/null | cut -d= -f2 || true)"
     if [[ -z "$ext" ]]; then
-      _audit_warn "${pub}:443 с SNI ${d} не отдал сертификат — REALITY на 443 не настроен на этот домен?"
+      _audit_warn "${pub}:${rp} с SNI ${d} не отдал сертификат — REALITY на ${rp} не настроен на этот домен?"
     elif [[ "$ext" == "$loc" ]]; then
-      _audit_ok "Снаружи ${pub}:443 (SNI ${d}) отдаёт ваш сертификат — маскировка работает"
+      _audit_ok "Снаружи ${pub}:${rp} (SNI ${d}) отдаёт ваш сертификат — маскировка работает"
     else
-      _audit_warn "Снаружи ${pub}:443 (SNI ${d}) отдаёт ЧУЖОЙ сертификат — в панели ещё старый target/dest"
+      _audit_warn "Снаружи ${pub}:${rp} (SNI ${d}) отдаёт ЧУЖОЙ сертификат — в панели ещё старый target/dest"
     fi
   fi
-  _audit_info "Сверьте в панели: target/dest = ${SITE_LISTEN}:${SITE_PORT}, serverNames содержит ${d}, xver = $([[ "$SITE_PP" -eq 1 ]] && echo 1 || echo 0), SNI в Hosts = ${d}"
+  _audit_info "Сверьте в панели: inbound REALITY port = ${rp}, target/dest = ${SITE_LISTEN}:${SITE_PORT}, serverNames содержит ${d}, xver = $([[ "$SITE_PP" -eq 1 ]] && echo 1 || echo 0), SNI в Hosts = ${d}"
 }
 
 site_fix_443() {
@@ -11348,11 +11550,17 @@ _audit_site_port443() {
     fi
   done
   # 3) сайт в режиме public на ноде
-  local st_mode=""
+  local st_mode="" st_rp=""
   [[ -f "$SITE_STATE_FILE" ]] && st_mode="$(sed -n 's/^SITE_MODE_ACTIVE=//p' "$SITE_STATE_FILE" | head -1)"
+  [[ -f "$SITE_STATE_FILE" ]] && st_rp="$(sed -n 's/^SITE_REALITY_PORT=//p' "$SITE_STATE_FILE" | head -1)"
+  [[ "$st_rp" =~ ^[0-9]+$ ]] || st_rp=443
   if [[ "$st_mode" == "public" ]] || _site_conf_has_public443; then
-    _audit_warn "Сайт-маскировка в режиме public на ноде: nginx займёт 443, как только он освободится, и Xray-профиль на 443 сломается. Исправить: ${fix}"
-    bad=1
+    if [[ "$st_rp" != 443 ]] && ! _audit_in_list 443 "${DETECTED_CLIENT_PORTS[@]:-}"; then
+      _audit_info "Сайт-маскировка в режиме public (nginx на 443); порт REALITY по ${SITE_STATE_FILE} — ${st_rp}, nginx на 443 с ним не конфликтует"
+    else
+      _audit_warn "Сайт-маскировка в режиме public на ноде: nginx займёт 443, как только он освободится, и Xray-профиль на 443 сломается. Исправить: ${fix}"
+      bad=1
+    fi
   fi
   [[ "$bad" -eq 0 ]] && _audit_ok "443 не занят сторонним веб-сервером; сайт (если есть) только на локальном порту для REALITY"
   return 0
